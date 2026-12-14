@@ -28,7 +28,10 @@ import ssl
 import shutil
 import datetime
 import signal
+import difflib
+import stat
 import tempfile
+from contextlib import contextmanager, nullcontext
 import tarfile
 import glob
 import zlib
@@ -36,8 +39,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http import cookies
 from urllib.parse import urlparse
 import urllib.request
+import fcntl
+import shlex
 
-VERSION = "3.0.0"
+VERSION = "3.0.15"
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
 PANEL_CONF = os.environ.get("RATHOLE_PANEL_CONF", "/etc/netifay/config.json")
@@ -103,14 +108,22 @@ def read_file(path, default=""):
 
 
 def write_file(path, text, mode=0o644):
+    _write_bytes(path, text.encode("utf-8"), mode)
+
+
+def _write_bytes(path, data, mode):
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(mode="wb", dir=d or ".", delete=False) as f:
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.replace(f.name, path)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
 
 
 def is_ipv4(s):
@@ -310,6 +323,8 @@ def parse_toml(text):
             while "]" not in re.sub(r'"[^"]*"', "", buf) and i < len(lines):
                 buf += " " + _clean(lines[i])
                 i += 1
+            if am.group(1) == "ports" and "'" in buf:
+                raise ApiError("در فهرست پورت‌ها فقط از گیومهٔ دوتایی استفاده کنید")
             data[sect][am.group(1)] = re.findall(r'"([^"]*)"', buf)
             continue
         m = re.match(r"^\[([^\]]+)\]\s*(#.*)?$", s)
@@ -737,6 +752,8 @@ def hy_layered(t):
 def alloc_layer_ports(t, existing=None, wanted=None):
     """Two free internal UDP ports (on 127.0.0.1) for the FEC / Fake TCP hops of a Hysteria2 tunnel."""
     if existing and len(existing.get("layer_ports") or []) == 2:
+        if any(s["type"] == "udp" and s["port"] in existing["layer_ports"] for s in t["services"]):
+            raise ApiError("پورت سرویس با پورت داخلی لایه تداخل دارد")
         return list(existing["layer_ports"])
     taken = set(listening("udp")) | set(listening("tcp"))
     for n_ in list_names():
@@ -1010,13 +1027,30 @@ def gen_service(name, use_gre=True):
 
 
 # ---------------------------------------------------------------- crontab
+def checked(cmd, timeout=40):
+    rc, out = run(cmd, timeout=timeout)
+    if rc:
+        raise ApiError("%s (%s): %s" % (" ".join(cmd), rc, out.strip()[-400:]))
+    return out
+
+
 def cron_get():
-    rc, out = run(["crontab", "-l"])
-    return out if rc == 0 else ""
+    # Keep diagnostics separate from the table we may later write back.
+    try:
+        proc = subprocess.run(["crontab", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=dict(os.environ, LC_ALL="C"), timeout=25)
+        if proc.returncode == 0:
+            return proc.stdout.decode("utf-8")
+        if proc.returncode == 1 and not proc.stdout and re.fullmatch(
+                rb"no crontab for [^\r\n]+", proc.stderr.strip()):
+            return ""
+        raise ApiError("خواندن crontab ناموفق بود: " + proc.stderr.decode("utf-8", "replace")[-300:])
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as e:
+        raise ApiError("خطای خواندن crontab: %s" % e) from e
 
 
 def cron_set(lines):
-    text = "\n".join(l for l in lines if l.strip()) + "\n"
+    text = "".join(line + "\n" for line in lines)
     rc, out = run(["crontab", "-"], input_text=text)
     if rc != 0:
         raise ApiError("ثبت crontab ناموفق بود: " + out.strip())
@@ -1030,10 +1064,54 @@ def cron_remove_tag(lines, tag_suffix):
     return [l for l in lines if not l.rstrip().endswith(tag_suffix)]
 
 
+def _watch_job(name, ipt=False, legacy=False):
+    interval = 5 if ipt else 2
+    tag = ("# rp-ipt-" if ipt else "# gre-rathole-") + name
+    script = p_cfg(name, "iptables") if ipt else p_gre(name)
+    command = "/bin/bash " + (script if legacy else shlex.quote(script)) + (" watch" if ipt else "")
+    if not legacy:
+        # Keep the check and the job under one lock, shared with manual stop.
+        command = ("(flock -n 8 && systemctl is-active --quiet %s && %s) 8<%s"
+                   % (shlex.quote(svc(name)), command, shlex.quote(p_service(name))))
+    return "*/%d * * * * %s >/dev/null 2>&1 %s" % (interval, command, tag)
+
+
+def _upgrade_watchers(names):
+    replacements = {}
+    for name in names:
+        for ipt in (False, True):
+            replacements[_watch_job(name, ipt, True)] = _watch_job(name, ipt)
+    if replacements:
+        before = cron_lines()
+        after = [replacements.get(line, line) for line in before]
+        if after != before:
+            cron_set(after)
+
+
+@contextmanager
+def _watch_stop_lock(name):
+    try:
+        handle = open(p_service(name), "rb")
+    except FileNotFoundError:
+        yield
+        return
+    with handle:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise ApiError("بررسی خودکار هنوز تمام نشده است. توقف را دوباره امتحان کنید")
+                time.sleep(0.1)
+        yield
+
+
 def watcher_add(name):
     tag = "# gre-rathole-%s" % name
     lines = cron_remove_tag(cron_lines(), tag)
-    lines.append("*/2 * * * * /bin/bash %s >/dev/null 2>&1 %s" % (p_gre(name), tag))
+    lines.append(_watch_job(name))
     cron_set(lines)
 
 
@@ -1041,72 +1119,123 @@ def watcher_remove(name):
     cron_set(cron_remove_tag(cron_lines(), "# gre-rathole-%s" % name))
 
 
-def restart_cron_get(name):
+def restart_cron_get(name, lines=None):
     tag = "#" + svc(name)
-    for l in cron_lines():
-        if l.rstrip().endswith(tag) and not l.lstrip().startswith("#"):
-            sched = " ".join(l.split()[:5])
-            for k, v in CRON_CHOICES.items():
-                if v == sched:
-                    return k
-            return sched
-    return ""
+    rows = [l for l in (cron_lines() if lines is None else lines)
+            if l.rstrip().endswith(tag) and not l.lstrip().startswith("#")]
+    if len(rows) > 1:
+        return "multiple"
+    if not rows:
+        return ""
+    sched = " ".join(rows[0].split()[:5])
+    return next((k for k, v in CRON_CHOICES.items() if v == sched), sched)
+
+
+def _reset_script(unit, *, legacy=False):
+    op = "restart" if legacy else "try-restart"
+    return "#! /bin/bash\nsystemctl daemon-reload\nsystemctl %s %s\n" % (op, unit)
+
+
+def _upgrade_reset(name):
+    path = p_reset(name)
+    unit = svc(name)
+    if not os.path.islink(path) and read_file(path) == _reset_script(unit, legacy=True):
+        write_file(path, _reset_script(unit), 0o755)
+
+
+def _upgrade_resets():
+    pending = _pending_move()
+    if "*" in pending:
+        return
+    names = set(list_names()) - pending
+    try:
+        _upgrade_watchers(names)
+    except (OSError, ApiError) as exc:
+        print("Watcher migration failed:", exc, file=sys.stderr)
+    for name in names:
+        try:
+            _upgrade_reset(name)
+        except (OSError, ApiError) as exc:
+            print("Scheduled restart migration failed:", name, exc, file=sys.stderr)
 
 
 def restart_cron_set(name, choice):
     if choice not in CRON_CHOICES:
         raise ApiError("بازه زمانی نامعتبر است")
     tag = "#" + svc(name)
-    lines = cron_remove_tag(cron_lines(), tag)
+    before = cron_lines()
+    if restart_cron_get(name, before) == "multiple":
+        raise ApiError("چند زمان‌بندی برای این تانل وجود دارد: " + name)
+    lines = cron_remove_tag(before, tag)
     if choice:
         # NOTE: the original script kills *every* rathole process here, which
         # drops all other tunnels too. We only restart this one service.
-        write_file(p_reset(name),
-                   "#! /bin/bash\nsystemctl daemon-reload\nsystemctl restart %s\n" % svc(name), 0o755)
+        write_file(p_reset(name), _reset_script(svc(name)), 0o755)
         lines.append("%s %s %s" % (CRON_CHOICES[choice], p_reset(name), tag))
-    else:
+    cron_set(lines)
+    if not choice:
         try:
             os.remove(p_reset(name))
-        except OSError:
+        except FileNotFoundError:
             pass
-    cron_set(lines)
+        except OSError as exc:
+            try:
+                cron_set(before)
+            except Exception as rollback:
+                raise ApiError("حذف فایل و بازگردانی زمان‌بندی ناموفق بود: %s / %s" % (exc, rollback)) from exc
+            raise ApiError("فایل حذف نشد؛ زمان‌بندی قبلی حفظ شد: %s" % exc) from exc
 
 
 # ---------------------------------------------------------------- system state
-def list_names():
-    out = []
+def list_names(strict=False):
+    out = set()
     dirs = [(CORE_DIR, ".toml"), (BH_DIR, ".toml")] + [(g["dir"], ".meta.json") for g in GEN.values()]
     for d, suf in dirs:
         try:
             for f in os.listdir(d):
                 if f.endswith(suf):
                     n = f[:-len(suf)]
-                    if NAME_RE.match(n) and n not in out:
-                        out.append(n)
-        except OSError:
-            pass
-    out.sort(key=lambda n: (0 if n.startswith("iran") else 1, int(NAME_RE.match(n).group(2))))
-    return out
+                    if NAME_RE.match(n):
+                        if strict and n in out:
+                            raise ApiError("نام تانل تکراری در پوشه‌های مختلف: " + n)
+                        out.add(n)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if strict:
+                raise ApiError("خواندن پوشه تنظیمات ناموفق بود: %s" % d) from exc
+    return sorted(out, key=lambda n: (0 if n.startswith("iran") else 1, int(NAME_RE.match(n).group(2))))
 
 
 def load_tunnel(name):
     eng = engine_of(name)
-    if eng in GEN:
-        return load_gen(name, eng)
-    if eng == "backhaul":
-        return load_bh(name)
-    t = _load_rathole(name)
-    t["engine"] = "rathole"
-    return t
+    try:
+        if eng in GEN:
+            t = load_gen(name, eng)
+        elif eng == "backhaul":
+            t = load_bh(name)
+        else:
+            t = _load_rathole(name)
+            t["engine"] = "rathole"
+        _listener_ports(t)
+        return t
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
+        raise ApiError("فایل تنظیمات تانل %s نامعتبر است" % name) from exc
 
 
 def _load_rathole(name):
     path = p_toml(name, "rathole")
     if not os.path.isfile(path):
         raise ApiError("تانل %s پیدا نشد" % name)
+    return _parse_rathole(name, read_file(path), read_file(p_gre(name)))
+
+
+def _parse_rathole(name, text, g):
     m = NAME_RE.match(name)
     role, port = m.group(1), int(m.group(2))
-    d = parse_toml(read_file(path))
+    d = parse_toml(text)
+    if not d.get("server" if role == "iran" else "client"):
+        raise ApiError("تنظیمات Rathole ناقص است")
     t = {"name": name, "role": role, "port": port, "services": [], "ipv6": False,
          "gre_ip": "", "peer_ip": "", "local_domain": "", "remote_domain": "",
          "mtu": 1476, "retry": 1}
@@ -1140,7 +1269,6 @@ def _load_rathole(name):
             t["services"].append({"port": sp, "type": vals.get("type", "tcp"), "name": sect[len(prefix):]})
     t["services"].sort(key=lambda s: s["port"])
     # GRE script
-    g = read_file(p_gre(name))
     t["link"] = "gre"
     for k, v in re.findall(r'^(DEV|MODE|LOCAL_DOMAIN|REMOTE_DOMAIN|GRE_LOCAL_IP|MTU)="([^"]*)"', g, re.M):
         if k == "MODE" and v in LINK_TYPES:
@@ -1173,7 +1301,7 @@ def _load_rathole(name):
         pre = "server" if role == "iran" else "client"
         t["cdn_tls"] = bool(d.get(pre + ".transport.websocket", {}).get("tls", False))
         if role == "iran":
-            mm = re.search(r"^# panel-cdn-domain: (\S+)", read_file(path), re.M)
+            mm = re.search(r"^# panel-cdn-domain: (\S+)", text, re.M)
             t["cdn_domain"] = mm.group(1) if mm else ""
             t["p12_pass"] = str(d.get("server.transport.tls", {}).get("pkcs12_password", ""))
         else:
@@ -1194,11 +1322,13 @@ def sys_read(path):
     return read_file(path, "").strip()
 
 
-def runtime_state(t):
+def runtime_state(t, lines=None, states=None):
     name, dev = t["name"], t["dev"]
     st = {}
-    rc, out = run(["systemctl", "show", svc(name), "-p", "ActiveState,SubState,NRestarts,ActiveEnterTimestamp,UnitFileState"])
-    kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    if lines is None:
+        lines = cron_lines()
+    unit = svc(name)
+    kv = (states if states is not None else unit_states([unit])).get(unit, {})
     st["active"] = kv.get("ActiveState", "unknown")
     st["sub"] = kv.get("SubState", "")
     st["enabled"] = kv.get("UnitFileState", "")
@@ -1216,8 +1346,8 @@ def runtime_state(t):
         st["ep_remote"] = mm.group(1) if mm else ""
         mm = re.search(r"local (\S+)", out)
         st["ep_local"] = mm.group(1) if mm else ""
-    st["restart_cron"] = restart_cron_get(name)
-    st["watcher"] = any(l.rstrip().endswith("# gre-rathole-%s" % name) for l in cron_lines())
+    st["restart_cron"] = restart_cron_get(name, lines)
+    st["watcher"] = any(l.rstrip().endswith("# gre-rathole-%s" % name) for l in lines)
     return st
 
 
@@ -1232,20 +1362,14 @@ def _net_iface():
     return m.group(1) if m else ""
 
 
-def _net_bytes(iface):
-    rx = tx = 0
-    for line in read_file("/proc/net/dev").splitlines()[2:]:
-        if ":" not in line:
-            continue
-        name, data = line.split(":", 1)
-        name = name.strip()
-        f = data.split()
-        if len(f) < 9:
-            continue
-        if (iface and name == iface) or (not iface and not _VIRT_IF.match(name)):
-            rx += int(f[0])
-            tx += int(f[8])
-    return rx, tx
+def _net_sample(counters, iface):
+    if iface:
+        return {iface: counters[iface]} if iface in counters else {}
+    return {k: v for k, v in counters.items() if k != "*" and not _VIRT_IF.match(k)}
+
+
+def _live_sample(iface):
+    return _net_sample(_net_counters(), iface)
 
 
 def _cpu_times():
@@ -1262,20 +1386,26 @@ def _cpu_times():
 def cpu_sampler():
     prev = _cpu_times()
     iface, n_if = _net_iface(), 0
-    nprev, tprev = _net_bytes(iface), time.time()
+    nprev, tprev = _live_sample(iface), time.monotonic()
     while True:
         time.sleep(2)
         n_if += 1
-        if n_if >= 30:          # re-detect the main interface every minute
+        if n_if >= 30:
             n_if, new_if = 0, _net_iface()
             if new_if != iface:
-                iface = new_if
-                nprev, tprev = _net_bytes(iface), time.time()
-        ncur, tcur = _net_bytes(iface), time.time()
-        dt_ = max(tcur - tprev, 0.5)
-        NET.update(rx=max(0, int((ncur[0] - nprev[0]) / dt_)), tx=max(0, int((ncur[1] - nprev[1]) / dt_)),
-                   rx_total=ncur[0], tx_total=ncur[1], iface=iface)
-        nprev, tprev = ncur, tcur
+                iface, nprev = new_if, {}
+        ncur, tcur = _live_sample(iface), time.monotonic()
+        if ncur:
+            dt_ = max(tcur - tprev, 0.5)
+            common = nprev.keys() & ncur.keys()
+            rates = [int(sum(max(0, ncur[k][i] - nprev[k][i]) for k in common) / dt_)
+                     for i in (0, 1)]
+            NET.update(rx=rates[0], tx=rates[1], iface=iface,
+                       rx_total=sum(v[0] for v in ncur.values()),
+                       tx_total=sum(v[1] for v in ncur.values()))
+            nprev, tprev = ncur, tcur
+        else:
+            NET.update(rx=0, tx=0)
         cur = _cpu_times()
         out = []
         for (n1, t1, i1), (n2, t2, i2) in zip(prev, cur):
@@ -1301,6 +1431,9 @@ TRAFFIC_TICK = 10
 TRAFFIC_SAVE = 60
 TRAFFIC = {"v": 1, "since": 0, "boot": 0, "t": 0, "iface": "", "last": {}, "slots": {}, "total": [0, 0]}
 TRAFFIC_LOCK = threading.Lock()
+TRAFFIC_IO = threading.Lock()
+TRAFFIC_READY = threading.Event()
+TRAFFIC_DIRTY = threading.Event()
 
 
 def _boot_time():
@@ -1370,38 +1503,97 @@ def traffic_tick(now=None, iface=None, counters=None, boot=None):
     counters = _net_counters() if counters is None else counters
     boot = _boot_time() if boot is None else boot
     iface = _net_iface() if iface is None else iface
-    key = iface if iface and iface in counters else "*"
+    sample = _net_sample(counters or {}, iface)
+    if not sample:
+        return
+    key = iface or "*"
     with TRAFFIC_LOCK:
         T = TRAFFIC
+        # Do not advance a known baseline until we can distinguish a reboot
+        # from a counter reset. The next valid sample covers the gap.
+        if T["boot"] and not boot:
+            return
         if not T["since"]:
             T["since"] = int(now)
         rebooted = bool(T["boot"] and boot and abs(boot - T["boot"]) > 5)   # btime wobbles by a second
-        cur = counters.get(key)
-        if cur is not None:
-            prev = None if rebooted else T["last"].get(key)
-            lt = T["t"] or now
-            if rebooted:                   # counters restarted at 0 when the server booted
+        # A sum cannot distinguish an interface reset from a change of membership.
+        # Keep individual baselines, including the time of a missed sample.
+        missing = T.get("missing", {})
+        lt = T["t"] or now
+        for name, cur in sample.items():
+            prev = T["last"].get(name)
+            if rebooted:
                 drx, dtx = cur
                 start = max(boot, lt)
-            elif prev is None:             # first look at this interface: just take a baseline
-                drx = dtx = 0
-                start = now
-            else:                          # a counter that went down was reset: count from 0
-                drx = cur[0] - prev[0] if cur[0] >= prev[0] else cur[0]
-                dtx = cur[1] - prev[1] if cur[1] >= prev[1] else cur[1]
-                start = lt
-            start = max(start, now - TRAFFIC_KEEP)
-            if start > now:
-                start = now
-            _traffic_add(start, now, drx, dtx)
+            elif prev is None:
+                continue
+            else:
+                drx, dtx = (v - old if v >= old else v for v, old in zip(cur, prev))
+                start = missing.get(name, lt)
+            _traffic_add(min(now, max(start, now - TRAFFIC_KEEP)), now, drx, dtx)
         if boot:
             T["boot"] = boot
-        T["last"] = {n: [v[0], v[1]] for n, v in counters.items()}
+        latest = {n: list(v) for n, v in counters.items() if n != "*"}
+        gaps = {}
+        # A temporarily absent adapter may become the default route later.
+        # After reboot its old counters are invalid, but its identity is known.
+        if rebooted:
+            for name in _net_sample(T["last"], ""):
+                if name not in latest:
+                    latest[name] = [0, 0]
+                    gaps[name] = int(max(boot, lt))
+        else:
+            for name, prev in _net_sample(T["last"], "").items():
+                last_seen = missing.get(name, lt)
+                if name not in latest and now - TRAFFIC_KEEP <= last_seen <= now:
+                    latest[name] = prev
+                    gaps[name] = int(last_seen)
+        T["last"], T["missing"] = latest, gaps
         T["t"] = now
         T["iface"] = key
 
 
 def traffic_save():
+    # Shutdown may race the first load or a periodic flush.
+    if not TRAFFIC_READY.is_set():
+        return
+    with TRAFFIC_IO:
+        if TRAFFIC_READY.is_set():
+            _flush_traffic()
+
+
+def _reserve_traffic_space():
+    # Keep one preallocated replacement on the same filesystem.
+    try:
+        with open(TRAFFIC_FILE + ".reserve", "xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            os.posix_fallocate(f.fileno(), 0, 512 * 1024)
+            os.fsync(f.fileno())
+    except FileExistsError:
+        pass
+    except (OSError, AttributeError) as exc:
+        print("traffic: reserve unavailable:", exc)
+        try:
+            os.unlink(TRAFFIC_FILE + ".reserve")
+        except OSError:
+            pass
+
+
+def _save_reserved_traffic(text):
+    path = TRAFFIC_FILE + ".reserve"
+    data = text.encode("utf-8")
+    with open(path, "r+b") as f:
+        if len(data) > os.fstat(f.fileno()).st_size:
+            raise OSError("traffic reserve too small")
+        f.write(data)
+        f.flush()
+        f.truncate(len(data))
+        os.fsync(f.fileno())
+    os.replace(path, TRAFFIC_FILE)
+    _sync_dir(os.path.dirname(TRAFFIC_FILE) or ".")
+
+
+def _flush_traffic():
     with TRAFFIC_LOCK:
         cutoff = time.time() - TRAFFIC_KEEP
         TRAFFIC["slots"] = {k: v for k, v in TRAFFIC["slots"].items() if int(k) >= cutoff}
@@ -1409,51 +1601,77 @@ def traffic_save():
     try:
         write_file(TRAFFIC_FILE, text, 0o600)
     except OSError as e:
-        print("traffic: could not save %s: %s" % (TRAFFIC_FILE, e))
-
-
-def _traffic_valid(d):
-    try:
-        ok = (isinstance(d, dict) and isinstance(d.get("slots"), dict) and isinstance(d.get("last"), dict)
-              and len(d.get("total", [])) == 2)
-        if not ok:
-            return False
-        for k, v in d["slots"].items():
-            int(k)
-            if len(v) != 2 or min(int(v[0]), int(v[1])) < 0:
-                return False
-        return True
-    except (TypeError, ValueError):
-        return False
+        try:
+            _save_reserved_traffic(text)
+        except OSError as backup_error:
+            TRAFFIC_DIRTY.set()
+            print("traffic: save failed:", e, backup_error)
+            return
+    TRAFFIC_DIRTY.clear()
+    _reserve_traffic_space()
 
 
 def traffic_load():
-    raw = read_file(TRAFFIC_FILE, "")
-    if not raw:
+    with TRAFFIC_IO:
+        TRAFFIC_READY.clear()
+        try:
+            _load_traffic_history()
+        except OSError as exc:
+            print("traffic: history unavailable, retrying:", exc)
+            return False
+        _reserve_traffic_space()
+        TRAFFIC_DIRTY.clear()
+        TRAFFIC_READY.set()
+        return True
+
+
+def _load_traffic_history():
+    try:
+        with open(TRAFFIC_FILE, "rb") as source:
+            raw = source.read()
+    except FileNotFoundError:
         return
+
+    def number(x):
+        if type(x) is not int or x < 0:
+            raise ValueError("invalid traffic counter")
+        return x
+
+    def pair(values):
+        if not isinstance(values, list) or len(values) != 2:
+            raise ValueError("invalid traffic pair")
+        return [number(v) for v in values]
+
     try:
         d = json.loads(raw)
-    except ValueError:
-        d = None
-    if not _traffic_valid(d):
-        try:
-            os.replace(TRAFFIC_FILE, TRAFFIC_FILE + ".bad")
-        except OSError:
-            pass
-        print("traffic: %s was damaged; kept as .bad and started fresh" % TRAFFIC_FILE)
+        t = float(d.get("t") or 0)
+        if not 0 <= t < float("inf"):
+            raise ValueError("invalid time")
+        state = {"since": number(d.get("since", 0)), "boot": number(d.get("boot", 0)), "t": t,
+                 "iface": str(d.get("iface") or ""),
+                 "missing": {k: number(v) for k, v in d.get("missing", {}).items()},
+                 "last": {k: pair(v) for k, v in d["last"].items()},
+                 "slots": {str(int(k)): pair(v) for k, v in d["slots"].items()},
+                 "total": pair(d["total"])}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        bad = TRAFFIC_FILE + ".bad"
+        if os.path.exists(bad):
+            bad += "." + str(time.time_ns())
+        os.replace(TRAFFIC_FILE, bad)
+        print("traffic: damaged history retained in %s" % bad)
         return
     with TRAFFIC_LOCK:
-        TRAFFIC.update({
-            "since": int(d.get("since") or 0), "boot": int(d.get("boot") or 0), "t": float(d.get("t") or 0),
-            "iface": str(d.get("iface") or ""),
-            "last": {str(k): [int(v[0]), int(v[1])] for k, v in d["last"].items() if len(v) == 2},
-            "slots": {str(int(k)): [int(v[0]), int(v[1])] for k, v in d["slots"].items()},
-            "total": [int(d["total"][0]), int(d["total"][1])],
-        })
+        TRAFFIC.update(state)
 
 
 def traffic_loop():
-    traffic_load()
+    while True:
+        try:
+            if traffic_load():
+                break
+        except Exception as e:
+            print("traffic: load failed: %s" % e)
+        time.sleep(TRAFFIC_TICK)
     n, iface = 0, ""
     while True:
         try:
@@ -1461,7 +1679,7 @@ def traffic_loop():
                 iface = _net_iface()
             traffic_tick(iface=iface)
             n += 1
-            if n % (TRAFFIC_SAVE // TRAFFIC_TICK) == 0:
+            if TRAFFIC_DIRTY.is_set() or n % (TRAFFIC_SAVE // TRAFFIC_TICK) == 0:
                 traffic_save()
         except Exception as e:      # the counter must never stop the panel
             print("traffic: %s" % e)
@@ -1533,7 +1751,7 @@ def traffic_report(now=None, tz=0, cal="gregorian"):
 
     local = now + off
     day0 = int(local // 86400) * 86400 - off           # today's midnight, as UTC epoch
-    ld = datetime.datetime.utcfromtimestamp(local)
+    ld = datetime.datetime.fromtimestamp(local, datetime.timezone.utc)
     if cal == "jalali":
         jy, jm, _ = _g2j(ld.year, ld.month, ld.day)
         pjy, pjm = (jy, jm - 1) if jm > 1 else (jy - 1, 12)
@@ -1577,11 +1795,16 @@ def traffic_report(now=None, tz=0, cal="gregorian"):
 
 
 def a_traffic(p):
+    if not TRAFFIC_READY.is_set():
+        return {"ready": False}
     try:
         tz = int(p.get("tz") or 0)
     except (TypeError, ValueError):
         tz = 0
-    return traffic_report(tz=tz, cal="jalali" if p.get("cal") == "jalali" else "gregorian")
+    report = traffic_report(tz=tz, cal="jalali" if p.get("cal") == "jalali" else "gregorian")
+    if not report["updated"] and not any(report["total"].values()):
+        return {"ready": False, "waiting_sample": True}
+    return dict(report, ready=True, unsaved=TRAFFIC_DIRTY.is_set())
 
 
 # ---- IP / network info for the Overview page --------------------------------------------
@@ -1801,10 +2024,13 @@ def guard_once():
         if not LOCK.acquire(timeout=5):      # the user is changing something right now: next round
             return
         try:
+            # A manual stop may have completed while the initial check ran.
+            if run(["systemctl", "is-active", unit])[1].strip() != "active":
+                continue
             if run(chk, timeout=20)[0] == 0:
                 continue
             if fix == "restart":
-                rc, out = run(["systemctl", "restart", unit], timeout=60)
+                rc, out = run(["systemctl", "try-restart", unit], timeout=60)
             else:
                 rc, out = run(fix, timeout=60)
             ok = rc == 0 and run(chk, timeout=20)[0] == 0
@@ -1887,7 +2113,7 @@ def host_networks():
 
 
 # ---------------------------------------------------------------- validation of a tunnel form
-def build_tunnel(p, existing=None):
+def build_tunnel(p, existing=None, *, preview=False):
     if existing:
         role, port = existing["role"], existing["port"]
     else:
@@ -1961,6 +2187,8 @@ def build_tunnel(p, existing=None):
     if not svcs:
         raise ApiError("حداقل یک پورت سرویس وارد کنید")
     t["services"] = sorted(svcs, key=lambda s: s["port"])
+    if preview:
+        return t
 
     # --- port in use checks (Iran side listens on them)
     if role == "iran":
@@ -1977,25 +2205,37 @@ def build_tunnel(p, existing=None):
             if s["port"] in busy[s["type"]]:
                 raise ApiError("پورت %d/%s روی این سرور در حال استفاده است" % (s["port"], s["type"]))
 
-    if mode == "cdn":
-        return t
-    # --- GRE subnet conflicts (the classic multi-tunnel bug)
-    my_net = net30(t["gre_ip"])
-    my_dev = link_dev(name, t.get("link", "gre"))
-    for other in list_names():
-        if other == name:
-            continue
+    _check_subnet(t)
+    return t
+
+
+def _subnet_inventory(names):
+    owners = {}
+    for other in names:
         try:
-            o = load_tunnel(other)
+            ip = load_tunnel(other).get("gre_ip")
         except ApiError:
             continue
-        if o.get("gre_ip") and is_ipv4(o["gre_ip"]) and net30(o["gre_ip"]).overlaps(my_net):
-            raise ApiError("شبکه داخلی %s با تانل %s (IP %s) تداخل دارد. برای هر تانل یک شبکه /30 جدا بدهید، مثلاً عدد سوم را عوض کنید."
-                           % (my_net, other, o["gre_ip"]))
-    for dev, net in host_networks():
+        if ip and is_ipv4(ip):
+            owners.setdefault(net30(ip), {})[other] = ip
+    return owners, host_networks()
+
+
+def _check_subnet(t, inventory=None, *, replacing=None):
+    if t.get("mode") != "gre":
+        return
+    name = replacing or t["name"]
+    my_net = net30(t["gre_ip"])
+    my_dev = link_dev(name, t.get("link", "gre"))
+    owners, networks = inventory if inventory is not None else _subnet_inventory(list_names())
+    # All internal allocations are /30. Overlap is equivalent to equality.
+    for other, ip in owners.get(my_net, {}).items():
+        if other != name:
+            raise ApiError("شبکه داخلی %s با تانل %s (IP %s) تداخل دارد. برای هر تانل یک شبکه /30 جدا بدهید."
+                           % (my_net, other, ip))
+    for dev, net in networks:
         if dev != my_dev and net.overlaps(my_net) and net.prefixlen > 8:
             raise ApiError("شبکه داخلی %s با اینترفیس %s (%s) روی این سرور تداخل دارد" % (my_net, dev, net))
-    return t
 
 
 def link_endpoints_now(name):
@@ -2192,21 +2432,44 @@ def same_pair_link(t, o, cache):
     return bool(ia) and ia == ib
 
 
-def check_conflicts(t):
+def _reservation_config(name):
+    try:
+        return load_tunnel(name)
+    except ApiError:
+        eng = engine_of(name)
+        text = read_file(p_toml(name, eng), None)
+        if text is not None and not text.strip() and eng == "backhaul":
+            return None
+        match = NAME_RE.match(name)
+        role, port = match.group(1), int(match.group(2))
+        services = []
+        if eng == "backhaul":
+            try:
+                base = parse_toml(text).get("server", {})
+                for entry in base.get("ports", []):
+                    services.extend({"port": v_port(entry), "type": pr} for pr in ("tcp", "udp"))
+            except (ApiError, TypeError, ValueError, AttributeError):
+                services = []
+        return dict(name=name, engine=eng, role=role, port=port, services=services, damaged=True)
+
+
+def check_conflicts(t, replacing=None):
     """All config-level conflicts of a new/edited tunnel with everything else on this server."""
     mine = _listener_ports(t)
     panel_port = int(CONF.get("port", 0) or 0)
     for port, proto, kind in mine:
         if proto == "tcp" and port == panel_port:
             raise ApiError("پورت %d (%s) پورت خود پنل NETIFAY است؛ پورت دیگری انتخاب کنید" % (port, kind))
-    taken, cache = {}, {}
+    taken = {key: (name, "بازیابی تغییر پورت") for key, name in _move_ports(t["name"]).items()}
+    cache = {}
     for other in list_names():
-        if other == t["name"]:
+        if other in (t["name"], replacing):
             continue
-        try:
-            o = load_tunnel(other)
-        except ApiError:
+        o = _reservation_config(other)
+        if not o:
             continue
+        if o.get("damaged") and not o["services"]:
+            raise ApiError("رزرو پورت نامشخص است: " + other)
         for port, proto, kind in _listener_ports(o):
             taken[(port, proto)] = (other, kind)
         if same_pair_link(t, o, cache):
@@ -2215,7 +2478,7 @@ def check_conflicts(t):
                            "یا پورت‌ها را به همان تانل اضافه کنید، یا برای این تانل نوع لینک دیگری (GRE / IPIP / 6to4) انتخاب کنید، یا حالت «مستقیم»."
                            % (t["remote_domain"], lk, other, lk))
     sp = _site_ports()
-    cp = _client_ports()
+    cp = _client_ports() if mine else {}
     for port, proto, kind in mine:
         if (port, proto) in cp:
             raise ApiError("پورت %d/%s (%s) را کلاینت %s استفاده می‌کند؛ پورت دیگری انتخاب کنید" % (port, proto, kind, cp[(port, proto)]))
@@ -2337,20 +2600,75 @@ def a_audit(p):
 
 
 # ---------------------------------------------------------------- API actions
+def unit_states(units):
+    states = {}
+    for i in range(0, len(units), 100):
+        _, out = run(["systemctl", "show", "-p",
+                      "Id,ActiveState,SubState,NRestarts,ActiveEnterTimestamp,UnitFileState"] + units[i:i+100])
+        for block in out.split("\n\n"):
+            values = dict(l.split("=", 1) for l in block.splitlines() if "=" in l)
+            if values.get("Id"):
+                states[values["Id"]] = values
+    return states
+
+
+def _revision(name, eng):
+    paths = [p_toml(name, eng), p_gre(name, eng)]
+    if eng in GEN:
+        paths += [p_meta(name, eng), paths[0]+".pending", paths[0]+".pending.next"]
+    digest = hashlib.sha256(eng.encode())
+    for i, path in enumerate(paths):
+        try:
+            with open(path, "rb") as src:
+                digest.update(bytes([i]) + str(os.fstat(src.fileno()).st_ctime_ns).encode() +
+                              hashlib.sha256(src.read()).digest())
+        except FileNotFoundError:
+            continue
+    return digest.hexdigest()
+
+
+def _edit_view(name):
+    with LOCK:
+        t = load_tunnel(name)
+        t["revision"] = _revision(name, t["engine"])
+        return t
+
+
+def _check_revision(p, name, eng):
+    if "revision" in p and p["revision"] != _revision(name, eng):
+        raise ApiError("تنظیمات تغییر کرده است. فرم را دوباره باز کنید و تغییرات را بررسی کنید")
+
+
 def a_list(p):
     tunnels = []
-    for n in list_names():
+    names = list_names()
+    warning = ""
+    try:
+        lines = cron_lines() if names else []
+    except ApiError as exc:
+        lines, warning = [], str(exc)
+    states = unit_states([svc(n) for n in names])
+    for n in names:
         try:
-            t = load_tunnel(n)
-            t["state"] = runtime_state(t)
-        except ApiError as e:
-            t = {"name": n, "error": str(e)}
+            t = _edit_view(n)
+            t["state"] = runtime_state(t, lines, states)
+        except (ApiError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as e:
+            t = {"name": n, "role": NAME_RE.match(n).group(1), "engine": engine_of(n), "error": str(e)}
         tunnels.append(t)
-    return {"tunnels": tunnels, "system": system_info()}
+    info = system_info()
+    info["cron_error"] = warning
+    info["pending_move"] = sorted(_pending_move())
+    return {"tunnels": tunnels, "system": info}
 
 
 def a_get(p):
-    return load_tunnel(check_name(p.get("name")))
+    with LOCK:
+        t = _edit_view(check_name(p.get("name")))
+        try:
+            t["previous"] = restart_cron_get(t["name"])
+        except ApiError:
+            t["previous"] = None
+        return t
 
 
 def check_clone(p, t):
@@ -2374,11 +2692,11 @@ def check_clone(p, t):
             raise ApiError("برای کلون باید IP داخلی GRE را به یک شبکه جدید تغییر دهید")
 
 
-def a_create(p):
+def a_create(p, *, staged=False):
     if p.get("engine") == "backhaul":
-        return a_create_bh(p)
+        return a_create_bh(p, staged=staged)
     if p.get("engine") in GEN:
-        return a_create_gen(p)
+        return a_create_gen(p, staged=staged)
     if not os.path.isfile(CORE_BIN):
         raise ApiError("هسته rathole نصب نیست. از بخش «هسته» نصبش کنید.")
     with LOCK:
@@ -2386,78 +2704,91 @@ def a_create(p):
         t["engine"] = "rathole"
         check_clone(p, t)
         check_conflicts(t)
-        if os.path.exists(p_toml(t["name"], "rathole")) or os.path.exists(p_toml(t["name"], "backhaul")) \
+        if t["name"] in list_names() or os.path.exists(p_toml(t["name"], "rathole")) or os.path.exists(p_toml(t["name"], "backhaul")) \
                 or os.path.exists(p_service(t["name"], "rathole")):
             raise ApiError("تانل %s از قبل وجود دارد" % t["name"])
-        t["engine"] = "rathole"
-        if t["mode"] == "cdn":
-            if core_supports_websocket() is False:
-                raise ApiError("هسته rathole فعلی از websocket پشتیبانی نمی‌کند؛ نسخه 0.5.0 یا بالاتر لازم است")
-            log = cdn_check_log(t)
+        with nullcontext() if staged else tunnel_change(t["name"], "rathole"):
+            if t["mode"] == "cdn":
+                if core_supports_websocket() is False:
+                    raise ApiError("هسته rathole فعلی از websocket پشتیبانی نمی‌کند؛ نسخه 0.5.0 یا بالاتر لازم است")
+                log = cdn_check_log(t)
+                write_all(t)
+                checked(["systemctl", "daemon-reload"])
+                if not staged:
+                    _apply_state(svc(t["name"]))
+                return {"name": t["name"], "log": log}
+            a, b = resolve_check(t)
             write_all(t)
-            run(["systemctl", "daemon-reload"])
-            rc, out = run(["systemctl", "enable", "--now", svc(t["name"])])
-            if rc != 0:
-                log.append("خطای systemd: " + out.strip())
+            log = ["%s → %s" % (t["local_domain"], a), "%s → %s" % (t["remote_domain"], b)]
+            if not staged:
+                rc, out = run(["/bin/bash", p_gre(t["name"])])
+                log.append(link_log(t["name"], t["link"], out))
+            checked(["systemctl", "daemon-reload"])
+            if not staged:
+                _apply_state(svc(t["name"]))
+            watcher_add(t["name"])
             return {"name": t["name"], "log": log}
-        a, b = resolve_check(t)
-        write_all(t)
-        log = ["%s → %s" % (t["local_domain"], a), "%s → %s" % (t["remote_domain"], b)]
-        rc, out = run(["/bin/bash", p_gre(t["name"])])
-        log.append(link_log(t["name"], t["link"], out))
-        run(["systemctl", "daemon-reload"])
-        rc, out = run(["systemctl", "enable", "--now", svc(t["name"])])
-        if rc != 0:
-            log.append("خطای systemd: " + out.strip())
-        watcher_add(t["name"])
-        return {"name": t["name"], "log": log}
 
 
 def a_update(p):
     name = check_name(p.get("name"))
     with LOCK:
         old = load_tunnel(name)
-        if p.get("port") not in (None, "") and str(p.get("port")).strip() != str(old["port"]):
+        eng = old["engine"]
+        _check_revision(p, name, eng)
+        if eng in GEN and any(os.path.exists(p_cfg(name, eng) + ext) for ext in (".pending", ".pending.next")):
+            raise ApiError("قبل از ویرایش، نسخه دستی معلق را در ویرایش مستقیم بررسی و ذخیره کنید")
+        if p.get("port") not in (None, "") and str(p["port"]).strip() != str(old["port"]):
             return change_port(p, old)
-        if old.get("engine") == "backhaul":
-            return a_update_bh(p, old)
-        if old.get("engine") in GEN:
-            return a_update_gen(p, old)
-        t = build_tunnel(p, existing=old)
-        t["engine"] = "rathole"
-        check_conflicts(t)
-        if t["mode"] == "cdn":
-            if old.get("mode") != "cdn" and core_supports_websocket() is False:
-                raise ApiError("هسته rathole فعلی از websocket پشتیبانی نمی‌کند؛ نسخه 0.5.0 یا بالاتر لازم است")
-            if old.get("cdn_domain") != t["cdn_domain"] and t["role"] == "iran" and t["cdn_tls"]:
-                ensure_cert(name, t["cdn_domain"], t["p12_pass"], force=True)
-            write_all(t)
-            run(["systemctl", "daemon-reload"])
-            watcher_remove(name)
-            if old.get("mode") != "cdn":
-                run(["systemctl", "stop", svc(name)])
-                gre_down_all(name)
-                rc, out = run(["systemctl", "start", svc(name)])
-            else:
-                rc, out = run(["systemctl", "restart", svc(name)])
-            return {"name": name, "gre_rebuilt": False, "log": cdn_check_log(t),
-                    "warning": out.strip() if rc != 0 else ""}
-        gre_changed = (old.get("mode") == "cdn" or old.get("local_domain") != t["local_domain"] or
-                       old.get("remote_domain") != t["remote_domain"] or
-                       old.get("gre_ip") != t["gre_ip"] or old.get("link", "gre") != t["link"] or
-                       int(old.get("mtu") or 1476) != t["mtu"])
-        notes = resolve_check_ex(t, old)[2] if gre_changed else []
+        with tunnel_change(name, eng) as (_, _, state):
+            return _update_existing(p, old, state is None or state["active"])
+
+
+def _update_existing(p, old, active=True):
+    name = old["name"]
+    if old.get("engine") == "backhaul":
+        return a_update_bh(p, old, active)
+    if old.get("engine") in GEN:
+        return a_update_gen(p, old, active)
+    t = build_tunnel(p, existing=old)
+    t["engine"] = "rathole"
+    check_conflicts(t)
+    if t["mode"] == "cdn":
+        if old.get("mode") != "cdn" and core_supports_websocket() is False:
+            raise ApiError("هسته rathole فعلی از websocket پشتیبانی نمی‌کند؛ نسخه 0.5.0 یا بالاتر لازم است")
+        if old.get("cdn_domain") != t["cdn_domain"] and t["role"] == "iran" and t["cdn_tls"]:
+            ensure_cert(name, t["cdn_domain"], t["p12_pass"], force=True)
         write_all(t)
-        run(["systemctl", "daemon-reload"])
-        if gre_changed:
-            run(["systemctl", "stop", svc(name)])
+        checked(["systemctl", "daemon-reload"])
+        watcher_remove(name)
+        if old.get("mode") != "cdn":
+            checked(["systemctl", "stop", svc(name)])
             gre_down_all(name)
-            rc, out = run(["systemctl", "start", svc(name)])
+            if active:
+                _start_service(svc(name), "start")
         else:
-            rc, out = run(["systemctl", "restart", svc(name)])
-        watcher_add(name)
-        return {"name": name, "gre_rebuilt": gre_changed,
-                "warning": "\n".join(notes + ([out.strip()] if rc != 0 else []))}
+            if active:
+                _start_service(svc(name), "restart")
+        return {"name": name, "gre_rebuilt": False, "log": cdn_check_log(t),
+                "warning": ""}
+    gre_changed = (old.get("mode") == "cdn" or old.get("local_domain") != t["local_domain"] or
+                   old.get("remote_domain") != t["remote_domain"] or
+                   old.get("gre_ip") != t["gre_ip"] or old.get("link", "gre") != t["link"] or
+                   int(old.get("mtu") or 1476) != t["mtu"])
+    notes = resolve_check_ex(t, old)[2] if gre_changed else []
+    write_all(t)
+    checked(["systemctl", "daemon-reload"])
+    if gre_changed:
+        checked(["systemctl", "stop", svc(name)])
+        gre_down_all(name)
+        if active:
+            _start_service(svc(name), "start")
+    else:
+        if active:
+            _start_service(svc(name), "restart")
+    watcher_add(name)
+    return {"name": name, "gre_rebuilt": gre_changed,
+            "warning": "\n".join(notes)}
 
 
 def a_action(p):
@@ -2465,80 +2796,353 @@ def a_action(p):
     op = p.get("op")
     if op not in ("start", "stop", "restart"):
         raise ApiError("عملیات نامعتبر")
-    load_tunnel(name)
     with LOCK:
-        rc, out = run(["systemctl", op, svc(name)], timeout=40)
+        _guard_move(name)
+        t = load_tunnel(name)
+        _check_revision(p, name, t["engine"])
+        if op != "stop":
+            _start_service(svc(name), op)
+            return {}
+        _upgrade_reset(name)
+        if t.get("mode") == "gre" or t.get("engine") == "iptables":
+            _upgrade_watchers([name])
+        with _watch_stop_lock(name):
+            rc, out = run(["systemctl", op, svc(name)], timeout=40)
     if rc != 0:
         raise ApiError(out.strip() or "خطا در systemctl")
     return {}
 
 
+def _capture_files(paths):
+    files = {}
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                files[path] = (f.read(), os.fstat(f.fileno()).st_mode & 0o7777)
+        except FileNotFoundError:
+            continue
+    return files
+
+
+def _stable_state(unit, states):
+    state = states.get(unit, {})
+    if (state.get("ActiveState") not in ("active", "inactive", "failed") or
+            state.get("UnitFileState") not in ("enabled", "disabled")):
+        raise ApiError("وضعیت سرویس پایدار یا مشخص نیست: " + unit)
+    return {"enabled": state["UnitFileState"] == "enabled", "active": state["ActiveState"] == "active"}
+
+
+def _snapshot(name, eng):
+    files = _capture_files(_tunnel_files(name, eng))
+    unit = svc(name, eng)
+    state = _stable_state(unit, unit_states([unit])) if p_service(name, eng) in files else None
+    return files, state
+
+
+def _put_files(paths, files):
+    for path, (data, mode) in files.items():
+        _write_bytes(path, data, mode)
+    for path in set(paths) - files.keys():
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def _restore_files(name, eng, files):
+    _put_files(_tunnel_files(name, eng), files)
+
+
+def _start_service(unit, op="start"):
+    checked(["systemctl", op, unit], 60)
+    checked(["systemctl", "is-active", "--quiet", unit])
+
+
+def _apply_state(unit, state=None):
+    state = state or {"enabled": True, "active": True}
+    checked(["systemctl", "enable" if state["enabled"] else "disable", unit])
+    if state["active"]:
+        _start_service(unit)
+    else:
+        checked(["systemctl", "stop", unit])
+
+
+def _stop_for_rollback(unit):
+    # A combined disable --now can fail halfway. Retry independently.
+    rc, _ = run(["systemctl", "disable", "--now", unit], timeout=40)
+    if rc:
+        status = unit_states([unit]).get(unit, {})
+        if status.get("ActiveState") not in ("inactive", "failed"):
+            checked(["systemctl", "stop", unit])
+        if status.get("UnitFileState") != "disabled":
+            checked(["systemctl", "disable", unit])
+
+
+def _restore_change(name, eng, new, before, files, state):
+    errors = []
+
+    def attempt(fn, *args):
+        try:
+            fn(*args)
+            return True
+        except Exception as e:
+            errors.append(str(e))
+            return False
+
+    new_stopped = True
+    for target in ([new, name] if new else [name]):
+        if os.path.isfile(p_service(target, eng)):
+            if not attempt(_stop_for_rollback, svc(target, eng)):
+                if target == new:
+                    new_stopped = False
+                continue
+            attempt(gre_down_all, target)
+        attempt(_restore_files, target, eng, files if target == name else {})
+    # Preserve unrelated jobs added in the meantime.
+    try:
+        tags = tuple(tag for n in (name, new) if n for tag in
+                     ("#" + svc(n, eng), "# gre-rathole-" + n, "# rp-ipt-" + n))
+        current = cron_lines()
+        if current != before:
+            def other(rows):
+                return [l for l in rows if not l.rstrip().endswith(tags)]
+
+            if other(current) == other(before):
+                cron_set(before)
+            else:
+                cron_set(other(current) + [l for l in before if l.rstrip().endswith(tags)])
+    except Exception as e:
+        errors.append(str(e))
+    attempt(checked, ["systemctl", "daemon-reload"])
+    if state:
+        unit = svc(name, eng)
+        if new_stopped:
+            attempt(_apply_state, unit, state)
+        else:
+            errors.append("توقف سرویس جدید تأیید نشد؛ سرویس قبلی خودکار اجرا نشد")
+    return errors
+
+
+def _move_marker():
+    return os.path.join(BACKUP_DIR, ".move-in-progress.json")
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _pending_move():
+    try:
+        with open(_move_marker(), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return {check_name(data["name"]), check_name(data["new"])}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, TypeError, KeyError, ApiError):
+        return {"*"}
+
+
+def _move_ports(owner=None):
+    """Keep the original listeners reserved even during the gap between configs."""
+    try:
+        with open(_move_marker(), encoding="utf-8") as handle:
+            data = json.load(handle)
+        if owner and owner == data["new"]:  # staged creation under LOCK
+            return {}
+        name = check_name(data["name"])
+        return {(int(port), proto): name for port, proto in data["listeners"]}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, KeyError, ApiError):
+        # Older journals cannot reliably describe missing or partially restored files.
+        raise ApiError("ابتدا بازیابی تغییر پورت را کامل کنید")
+
+
+def _guard_move(*names):
+    pending = _pending_move()
+    if "*" in pending or pending.intersection(names):
+        raise ApiError("بازیابی تغییر پورت این تانل هنوز کامل نشده است")
+
+
+def a_retry_move(p):
+    with LOCK:
+        _recover_move()
+        _upgrade_resets()
+    return {}
+
+
+def _begin_move(name, eng, new, before, files, state):
+    marker = _move_marker()
+    if os.path.exists(marker):
+        raise ApiError("بازیابی تغییر پورت قبلی کامل نشده است")
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    tags = tuple(tag for n in (name, new) for tag in
+                 ("#" + svc(n, eng), "# gre-rathole-" + n, "# rp-ipt-" + n))
+    jobs = [line for line in before if line.rstrip().endswith(tags)]
+    data = {"name": name, "engine": eng, "new": new, "cron": jobs, "state": state,
+            "listeners": [(port, proto) for port, proto, _ in _listener_ports(load_tunnel(name))],
+            "files": {k: [_b64.b64encode(v).decode(), mode] for k, (v, mode) in files.items()}}
+    write_file(marker, json.dumps(data), 0o600)
+    try:
+        with open(marker, "rb") as f:
+            os.fsync(f.fileno())
+        _sync_dir(BACKUP_DIR)
+    except OSError:
+        # Nothing live has changed yet.
+        os.unlink(marker)
+        raise
+
+
+def _finish_move():
+    os.unlink(_move_marker())
+    _sync_dir(BACKUP_DIR)
+
+
+def _recover_move():
+    with LOCK:
+        try:
+            with open(_move_marker(), encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return
+        name, new = check_name(data["name"]), check_name(data["new"])
+        eng = data["engine"]
+        files = {path: (_b64.b64decode(blob, validate=True), mode)
+                 for path, (blob, mode) in data["files"].items()}
+        errors = _restore_change(name, eng, new, data["cron"], files, data["state"])
+        if errors:
+            raise ApiError("بازیابی پورت کامل نشد: " + " | ".join(errors))
+        _finish_move()
+
+
+@contextmanager
+def tunnel_change(name, eng, new=None):
+    """Caller holds LOCK. Keep exact local files, cron lines and both unit flags."""
+    _guard_move(name, new)
+    before = cron_lines()
+    files, state = _snapshot(name, eng)
+    if new:
+        _begin_move(name, eng, new, before, files, state)
+    try:
+        yield before, files, state
+        if new:
+            _finish_move()
+    except Exception as exc:
+        # A validation error must not restart an untouched running service.
+        unchanged = False
+        try:
+            unchanged = (not new or not any(os.path.exists(f) for f in _tunnel_files(new, eng))) and (
+                _snapshot(name, eng) == (files, state) and cron_lines() == before)
+        except (OSError, ApiError):
+            pass
+        if unchanged:
+            if new and os.path.exists(_move_marker()):
+                _finish_move()
+            raise
+        errors = _restore_change(name, eng, new, before, files, state)
+        if new and not errors and os.path.exists(_move_marker()):
+            _finish_move()
+        note = ("بازگردانی ناقص: " + " | ".join(errors)) if errors else "تغییرات لغو شد"
+        raise ApiError("%s — %s: %s" % (name, exc, note)) from exc
+
+
+def _merge_config(base, manual, generated, eng):
+    """Carry non-overlapping edits through regeneration. Reject ambiguous edits."""
+    if base == manual or manual == generated:
+        return generated
+    if eng in ("xray", "icmp"):
+        def unique_keys(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate key")
+            return obj
+
+        try:
+            base, manual, generated = [json.dumps(json.loads(v, object_pairs_hook=unique_keys), indent=2, sort_keys=True,
+                                                   ensure_ascii=False) + "\n"
+                                       for v in (base, manual, generated)]
+        except ValueError as exc:
+            raise ApiError("کانفیگ دستی JSON نامعتبر است") from exc
+    original = base.splitlines(True)
+    result = manual.splitlines(True)
+    # Only replace lines which still match their original generated values.
+    matching = difflib.SequenceMatcher(None, original, result, autojunk=False).get_matching_blocks()
+    target = generated.splitlines(True)
+    ops = difflib.SequenceMatcher(None, original, target, autojunk=False).get_opcodes()
+    for op, i, j, a, b in reversed(ops):
+        if op == "equal":
+            continue
+        block = next((m for m in matching if m.size and m.a <= i and j <= m.a + m.size), None)
+        if block is None:
+            raise ApiError("تداخل فرم با ویرایش دستی؛ تنظیمات قبلی حفظ می‌شود")
+        offset = block.b - block.a
+        result[i + offset:j + offset] = target[a:b]
+    merged = "".join(result)
+    if eng in ("xray", "icmp"):
+        json.loads(merged)
+    return merged
+
+
+def _move_edits(old, eng, new, files):
+    source = p_toml(old["name"], eng)
+    dest = p_toml(new, eng)
+    if eng != "iptables":
+        generator = {"rathole": gen_toml, "backhaul": gen_bh_toml}.get(eng, gen_engine_config)
+        manual = files[source][0].decode("utf-8")
+        generated = read_file(dest)
+        if not generated or not manual.strip():
+            raise ApiError("کانفیگ خالی یا ناخوانا است")
+        merged = _merge_config(generator(old), manual, generated, eng)
+        if merged != generated:
+            write_file(dest, merged, 0o600)
+    if source + ".bak" in files:
+        _write_bytes(dest + ".bak", *files[source + ".bak"])
+
+
 def change_port(p, old):
-    """Edit with a new tunnel port. The port is part of the tunnel's name (iran3080), so its files,
-    service, link device and cron entries all change name: the old tunnel is taken down and the
-    tunnel is built again under the new port with the same settings. If building the new one fails,
-    the old tunnel is put back exactly as it was (same files, same service). Caller holds LOCK."""
     name, eng = old["name"], old.get("engine") or engine_of(old["name"])
-    port = v_int(p.get("port"), "پورت تانل", 10, 65535)   # the engine's own builder checks its exact range
+    port = (v_int(p.get("port"), "شماره تانل", 10, 65535) if eng in ("icmp", "iptables")
+            else v_port(p.get("port"), "پورت تانل"))
     new = "%s%d" % (old["role"], port)
     if new in list_names() or any(os.path.exists(f) for f in _tunnel_files(new, eng)):
         raise ApiError("تانل %s از قبل وجود دارد" % new)
-    # snapshot everything needed to put the old tunnel back
-    snap = {}
-    for f in _tunnel_files(name, eng):
-        try:
-            st = os.stat(f)
-            with open(f, "rb") as fh:
-                snap[f] = (fh.read(), st.st_mode & 0o7777)
-        except OSError:
-            pass
-    cron_before = cron_lines()
-    sched = restart_cron_get(name)
-    unit = svc(name, eng)
-    was_active = run(["systemctl", "is-active", unit])[1].strip() == "active"
-    q = dict(p)
-    q.update({"name": new, "port": port, "role": old["role"], "engine": eng})
+    q = dict(p, name=new, port=port, role=old["role"], engine=eng)
+    if eng in GEN and eng != "gost":
+        q["transport"] = old.get("transport") or "tls"
     for k in ("clone_of", "state"):
         q.pop(k, None)
-    _remove_tunnel(name)
-    run(["systemctl", "daemon-reload"])
-    try:
-        res = a_create(q)
-    except Exception as e:
-        # put the old tunnel back exactly as it was
-        try:
-            if new in list_names() or any(os.path.exists(f) for f in _tunnel_files(new, eng)):
-                _remove_tunnel(new)
-        except Exception:
-            pass
-        for f, (data, mode) in snap.items():
-            try:
-                os.makedirs(os.path.dirname(f), exist_ok=True)
-                with open(f, "wb") as fh:
-                    fh.write(data)
-                os.chmod(f, mode)
-            except OSError:
-                pass
-        try:
-            cron_set(cron_before)
-        except ApiError:
-            pass
-        run(["systemctl", "daemon-reload"])
-        if os.path.exists(p_gre(name, eng)) and eng != "iptables":
-            run(["/bin/bash", p_gre(name, eng)])
-        if was_active:
-            run(["systemctl", "enable", "--now", unit], timeout=60)
-        if eng == "iptables":
-            ipt_watch_set(name, old["role"] == "iran" and old.get("mode") == "direct")
-        msg = str(e)
-        # two lines: each message is translated on its own (a full message inside another would mix)
-        raise ApiError("پورت عوض نشد و تانل قبلی (%s) بدون تغییر برگردانده شد:" % name + "\n" + msg)
-    if sched:
-        try:
+    if not core_ok(eng):
+        raise ApiError("هسته لازم برای تغییر پورت نصب نیست: " + engine_label(eng))
+    builder = {"rathole": build_tunnel, "backhaul": build_bh}.get(eng, build_gen)
+    candidate = builder(q, preview=True)
+    candidate["engine"] = eng
+    need_addons(candidate)
+    _check_subnet(candidate, replacing=name)
+    check_conflicts(candidate, replacing=name)
+    exempt = {(p, pr) for p, pr, _ in _listener_ports(old)}
+    _check_restore_ports(candidate, {pr: listening(pr) for pr in ("tcp", "udp")}, exempt)
+    with tunnel_change(name, eng, new) as (before, files, state):
+        if p_toml(name, eng) + ".pending" in files:
+            raise ApiError("قبل از تغییر پورت نسخه دستی معلق را بررسی و ذخیره کنید")
+        sched = restart_cron_get(name, before)
+        if sched not in CRON_CHOICES:
+            raise ApiError("زمان‌بندی سفارشی را قبل از تغییر پورت بررسی کنید")
+        _remove_tunnel(name)
+        checked(["systemctl", "daemon-reload"])
+        res = dict(a_create(q, staged=True) or {})
+        _move_edits(old, eng, new, files)
+        if sched:
             restart_cron_set(new, sched)
-        except ApiError:
-            pass
-    res = dict(res or {})
+        # A fresh unit stays disabled until startup and schedule migration succeed.
+        unit = svc(new, eng)
+        if state is None or state["active"]:
+            _start_service(unit)
+        if state is None or state["enabled"]:
+            checked(["systemctl", "enable", unit])
     res.update({"name": new, "renamed_from": name, "gre_rebuilt": old.get("mode") == "gre"})
     return res
 
@@ -2548,8 +3152,12 @@ def a_delete(p):
     with LOCK:
         if name not in list_names():
             raise ApiError("تانل %s پیدا نشد" % name)
-        _remove_tunnel(name)
-        run(["systemctl", "daemon-reload"])
+        _check_revision(p, name, engine_of(name))
+        if "revision" in p and p.get("previous") != restart_cron_get(name):
+            raise ApiError("زمان‌بندی تغییر کرده است. قبل از حذف، صفحه را تازه کنید")
+        with tunnel_change(name, engine_of(name)):
+            _remove_tunnel(name)
+            checked(["systemctl", "daemon-reload"])
     return {}
 
 
@@ -2651,7 +3259,7 @@ def a_port_test(p):
     udp_tunnel = eng == "hysteria" or (eng == "frp" and t.get("protocol") in ("kcp", "quic")) \
         or (eng == "gost" and t.get("transport") in ("kcp", "quic"))
     tunnel_conns = None
-    if listener and not udp_tunnel:
+    if listener and not udp_tunnel and eng not in ("dnstt", "icmp", "iptables"):
         flt = ("sport = :%d" if listener == t["role"] else "dport = :%d") % t["port"]
         rc, est = run(["ss", "-H", "-tn", "state", "established", flt])
         tunnel_conns = len([l for l in est.splitlines() if l.strip()]) if rc == 0 else None
@@ -2714,6 +3322,7 @@ def a_port_test(p):
         row["e2e"] = e2e.get(port, "")
         if ir and eng == "rathole" and row["listen"] and d["ctrl"] in ("", "error"):
             d["ctrl"] = "ok"          # rathole opens a service port only while its channel is up
+        row["ctrl"] = d["ctrl"]
         # verdict
         problems = []
         if active != "active":
@@ -2728,16 +3337,22 @@ def a_port_test(p):
             if not row["listen"]:
                 problems.append("قانون فوروارد iptables برای این پورت وجود ندارد" if eng == "iptables"
                                 else "این پورت روی سرور ایران باز نشده (تانل این پورت وصل نیست)")
+            elif typ == "tcp" and eng != "iptables" and (row["probe"] != "ok" or row["e2e"] == "noconn"):
+                problems.append("اتصال به پورت سرویس برقرار نشد")
             elif row["e2e"] == "closed":
                 problems.append("اتصال تا سرور خارج کامل نشد: طرف مقابل اتصال را بست (سرویس اصلی روی این پورت در خارج جواب نمی‌دهد یا تانل این پورت وصل نیست)")
         else:
             if typ == "tcp" and row["probe"] != "ok":
                 problems.append("روی این سرور سرویسی (مثلا Xray) روی این پورت جواب نمی‌دهد")
+            elif typ == "udp" and not row["listen"]:
+                problems.append("سرویس محلی UDP روی این پورت پیدا نشد")
             elif typ == "udp" and d["refused"] >= 3:
                 problems.append("اتصال به سرویس محلی %d بار رد شد" % d["refused"])
         if not problems and d["eof"] > 20:
             problems.append("قطع و وصل زیاد (%d بار early eof)" % d["eof"])
-        row["ok"] = not problems
+        uncertain = (eng in ("icmp", "dnstt") and (not ir or typ != "tcp")) or (
+            ir and eng != "iptables" and typ == "tcp" and not row["e2e"])
+        row["ok"] = None if uncertain and not problems else not problems
         row["problems"] = problems
         rows.append(row)
     if eng != "rathole" and tunnel_conns == 0:
@@ -2767,27 +3382,71 @@ def a_gre_info(p):
 
 def a_cron(p):
     name = check_name(p.get("name"))
-    load_tunnel(name)
     with LOCK:
+        _guard_move(name)
+        t = load_tunnel(name)
+        _check_revision(p, name, t["engine"])
+        if p.get("previous") != restart_cron_get(name):
+            raise ApiError("زمان‌بندی تغییر کرده است. صفحه را تازه کنید")
         restart_cron_set(name, str(p.get("schedule") or ""))
     return {}
 
 
+def _raw_readonly(name, eng):
+    return eng in ("iptables", "dnstt") or (eng == "icmp" and name.startswith("iran"))
+
+
 def a_raw_get(p):
+    with LOCK:
+        return _raw_view(p)
+
+
+def _raw_view(p):
     name = check_name(p.get("name"))
     eng = engine_of(name)
-    return {"text": read_file(p_toml(name)), "engine": eng, "generated": eng in GEN,
-            "readonly": eng == "iptables"}
+    pending = ""
+    if eng in ENGINES and eng != "iptables":
+        path = p_cfg(name, eng) + ".pending"
+        if not os.path.exists(path) and os.path.isfile(path + ".next"):
+            _guard_move(name)
+            os.replace(path + ".next", path)
+        pending = read_file(path)
+    return {"revision": _revision(name, eng), "text": read_file(p_toml(name)), "pending": pending, "engine": eng, "generated": eng in GEN,
+            "has_next": bool(pending and os.path.isfile(p_cfg(name, eng) + ".pending.next")),
+            "readonly": _raw_readonly(name, eng)}
 
 
 def a_raw_save(p):
+    with LOCK:
+        _guard_move(p.get("name"))
+        return _save_raw(p)
+
+
+def _save_raw(p):
     name = check_name(p.get("name"))
     text = str(p.get("text") or "")
     if not os.path.isfile(p_toml(name)):
         raise ApiError("تانل پیدا نشد")
     eng = engine_of(name)
-    if eng == "iptables":
-        raise ApiError("ویرایش مستقیم اسکریپت iptables مجاز نیست؛ از «ویرایش» استفاده کنید")
+    _check_revision(p, name, eng)
+    if _raw_readonly(name, eng):
+        if p.get("archive_pending") is True and eng in ("icmp", "dnstt"):
+            path = p_cfg(name, eng) + ".pending"
+            if not os.path.isfile(path) or read_file(path) != text or not text:
+                raise ApiError("نسخهٔ معلق تغییر کرده است. دوباره بررسی کنید")
+            archived = path + ".reviewed-" + str(time.time_ns())
+            if os.path.isfile(path + ".next"):
+                # Keep the first copy readable until the second is promoted atomically.
+                os.link(path, archived)
+                try:
+                    os.replace(path + ".next", path)
+                except OSError:
+                    os.unlink(archived)
+                    raise
+            else:
+                os.replace(path, archived)
+            return {"archived": archived, "more": os.path.isfile(path)}
+        raise ApiError("این فایل از تنظیمات تولید می‌شود. از فرم ویرایش استفاده کنید")
     if eng in GEN:
         if eng == "xray":
             try:
@@ -2798,27 +3457,54 @@ def a_raw_save(p):
         need = "[server]" if name.startswith("iran") else "[client]"
         if need not in text:
             raise ApiError("فایل باید بخش %s داشته باشد" % need)
+    if not text.strip():
+        raise ApiError("کانفیگ خالی است")
     if len(text) > 200000:
         raise ApiError("فایل خیلی بزرگ است")
-    with LOCK:
+    if eng not in GEN:
+        candidate = _backup_tunnel(name, eng, {
+            "tunnels/%s.toml" % name: text.encode(),
+            "tunnels/gre-%s.sh" % name: read_file(p_gre(name, eng)).encode()}, local=True)
+        if eng == "backhaul":
+            check_conflicts(candidate)
+    with tunnel_change(name, eng) as (_, _, state):
         path = p_toml(name)
-        old = read_file(path)
+        with open(path, encoding="utf-8") as source:
+            old = source.read()
         try:
             mode = os.stat(path).st_mode & 0o700 or 0o600
         except OSError:
             mode = 0o600
         write_file(path + ".bak", old, 0o600)
         write_file(path, text, mode)
-        rc, out = run(["systemctl", "restart", svc(name)], timeout=40)
-    return {"warning": out.strip() if rc != 0 else ""}
+        if state is None or state["active"]:
+            _start_service(svc(name), "restart")
+        more = eng in GEN and os.path.isfile(path + ".pending.next")
+        if more:
+            os.replace(path + ".pending.next", path + ".pending")
+        elif eng in GEN and os.path.isfile(path + ".pending"):
+            os.remove(path + ".pending")
+    return {"warning": "نسخهٔ دوم آمادهٔ بررسی در ویرایش مستقیم است" if more else ""}
 
 
 def a_restart_all(p):
     res = []
     with LOCK:
+        pending = _pending_move()
         for n in list_names():
-            rc, out = run(["systemctl", "restart", svc(n)], timeout=40)
-            res.append("%s: %s" % (n, "OK" if rc == 0 else out.strip()))
+            if n in pending or "*" in pending:
+                res.append(n + ": recovery pending")
+                continue
+            unit = svc(n)
+            status, state = run(["systemctl", "is-active", unit])
+            if status or state.strip() != "active":
+                res.append(n + ": skipped (" + (state.strip() or "unknown") + ")")
+                continue
+            rc, out = run(["systemctl", "try-restart", unit], timeout=40)
+            if not rc:
+                rc, out = run(["systemctl", "is-active", "--quiet", svc(n)])
+            res.append("%s: %s" % (n, "OK" if rc == 0 else
+                                     "systemctl try-restart failed (%d) %s" % (rc, out.strip())))
     return {"log": res}
 
 
@@ -2841,21 +3527,25 @@ def rathole_version(out):
     return "rathole %s%s" % (m.group(1), " (%s)" % t.group(1) if t else "")
 
 
+def _core_zip(data, engine):
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            members = [m for m in archive.infolist() if not m.is_dir()
+                       and os.path.basename(m.filename).startswith(engine)]
+            members.sort(key=lambda m: os.path.basename(m.filename) != engine)
+            for member in members:
+                with archive.open(member) as src:
+                    header = src.read(4)
+                    if header == b"\x7fELF":
+                        return header + src.read()
+    except zipfile.BadZipFile as exc:
+        raise ApiError("فایل zip خراب است") from exc
+    raise ApiError("فایل اجرایی لینوکس در zip پیدا نشد: " + engine)
+
+
 def install_core_bytes(data):
     if data[:2] == b"PK":
-        try:
-            z = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile:
-            raise ApiError("فایل zip خراب است")
-        member = None
-        for n in z.namelist():
-            base = os.path.basename(n)
-            if base.startswith("rathole") and not n.endswith("/") and not base.endswith(".zip"):
-                member = n
-                break
-        if not member:
-            raise ApiError("داخل zip فایلی به اسم rathole نبود")
-        data = z.read(member)
+        data = _core_zip(data, "rathole")
     if data[:4] != b"\x7fELF":
         raise ApiError("فایل باینری لینوکس (ELF) نیست")
     os.makedirs(CORE_DIR, exist_ok=True)
@@ -2871,8 +3561,12 @@ def install_core_bytes(data):
     if rc == 126 or rc == 127 or "Exec format" in out:
         os.remove(tmp)
         raise ApiError("این باینری روی این معماری اجرا نمی‌شود: " + out.strip())
+    version = rathole_version(out)
+    if rc or not re.search(r"\d+\.\d+", version):
+        os.remove(tmp)
+        raise ApiError("تأیید نسخه Rathole ناموفق بود (%d)" % rc)
     os.replace(tmp, CORE_BIN)
-    return rathole_version(out)
+    return version
 
 
 def a_core_upload(body):
@@ -2967,11 +3661,16 @@ def load_bh(name):
     path = p_toml(name, "backhaul")
     if not os.path.isfile(path):
         raise ApiError("تانل %s پیدا نشد" % name)
-    text = read_file(path)
+    return _parse_bh(name, read_file(path), read_file(p_gre(name, "backhaul")))
+
+
+def _parse_bh(name, text, g):
     m = NAME_RE.match(name)
     role, port = m.group(1), int(m.group(2))
     d = parse_toml(text)
     base = d.get("server" if role == "iran" else "client", {})
+    if not base:
+        raise ApiError("تنظیمات Backhaul ناقص است")
     meta = dict(re.findall(r"^# panel-([\w-]+): *(.*)$", text, re.M))
     t = {"name": name, "role": role, "port": port, "engine": "backhaul", "services": [], "ipv6": False,
          "gre_ip": "", "peer_ip": "", "local_domain": "", "remote_domain": "", "mtu": 1476,
@@ -2980,7 +3679,7 @@ def load_bh(name):
     t["token"] = str(base.get("token", ""))
     t["nodelay"] = bool(base.get("nodelay", False))
     t["keepalive"] = int(base.get("keepalive_period", 75) or 75)
-    t["heartbeat"] = int(base.get("heartbeat", 40) or 40)
+    t["heartbeat"] = _bh_heartbeat(base.get("heartbeat", 40), role, meta.get("link"))
     t["channel_size"] = int(base.get("channel_size", 2048) or 2048)
     t["mux_con"] = int(base.get("mux_con", 8) or 8)
     t["mux_version"] = int(base.get("mux_version", 1) or 1)
@@ -2996,6 +3695,15 @@ def load_bh(name):
             t["services"].append({"port": int(pp), "type": ty if ty in ("tcp", "udp") else "tcp"})
         except ValueError:
             pass
+    if role == "iran" and "ports" in meta:
+        ports = base.get("ports")
+        if not isinstance(ports, list) or not ports or any(not str(x).isdigit() for x in ports):
+            raise ApiError("قالب پورت‌های Backhaul قابل تطبیق نیست. از فرم ویرایش استفاده کنید")
+        actual = [v_port(x) for x in ports]
+        expected = {s["port"] for s in t["services"]}
+        if (len(actual) != len(set(actual)) or set(actual) != expected or port in expected or
+                bool(base.get("accept_udp", False)) != any(s["type"] == "udp" for s in t["services"])):
+            raise ApiError("پورت‌های Backhaul با مشخصات پنل هم‌خوان نیستند. از فرم ویرایش استفاده کنید")
     if not t["services"] and role == "iran":
         for entry in base.get("ports", []) or []:
             mm = re.match(r"^(?:[\d.]+:)?(\d+)", str(entry))
@@ -3003,12 +3711,12 @@ def load_bh(name):
                 t["services"].append({"port": int(mm.group(1)), "type": "tcp"})
     t["services"].sort(key=lambda x: x["port"])
     if role == "iran":
-        h, _ = split_hostport(base.get("bind_addr", ""))
+        h, endpoint_port = split_hostport(base.get("bind_addr", ""))
         t["ipv6"] = h.startswith("[")
-        bind_ip = h.strip("[]")
     else:
-        h, _ = split_hostport(base.get("remote_addr", ""))
-    g = read_file(p_gre(name, "backhaul"))
+        h, endpoint_port = split_hostport(base.get("remote_addr", ""))
+    if endpoint_port != port:
+        raise ApiError("پورت اتصال Backhaul با نام تانل مطابقت ندارد. از فرم تغییر پورت استفاده کنید")
     link = meta.get("link", "").strip()
     if link not in ("gre", "direct", "cdn"):
         link = "gre" if g else "direct"
@@ -3047,10 +3755,19 @@ def load_bh(name):
         t["cdn_domain"] = meta.get("cdn-domain", "").strip() if role == "iran" else h
     elif role == "kharej":
         t["remote_host"] = h
+    # Validate manually edited fields using the form's constraints too.
+    if t["services"]:
+        build_bh(t, preview=True)
     return t
 
 
-def build_bh(p, existing=None):
+def _bh_heartbeat(value, role, mode):
+    if role != "iran":
+        return 40
+    return v_int(value, "Heartbeat", 1, 80 if mode == "cdn" else 600, 40)
+
+
+def build_bh(p, existing=None, *, preview=False):
     if existing:
         role, port = existing["role"], existing["port"]
     else:
@@ -3089,9 +3806,7 @@ def build_bh(p, existing=None):
     t["nodelay"] = bool(p.get("nodelay"))
     t["ipv6"] = bool(p.get("ipv6")) and role == "iran" and mode in ("direct", "cdn")
     t["keepalive"] = v_int(p.get("keepalive"), "Keepalive", 5, 600, 75)
-    t["heartbeat"] = v_int(p.get("heartbeat"), "Heartbeat", 1, 600, 40)
-    if mode == "cdn" and role == "iran" and t["heartbeat"] > 80:
-        raise ApiError("در حالت CDN مقدار Heartbeat باید کمتر از 80 ثانیه باشد (کلادفلر اتصال بیکار را بعد از 100 ثانیه می‌بندد)")
+    t["heartbeat"] = _bh_heartbeat(p.get("heartbeat"), role, mode)
     t["channel_size"] = v_int(p.get("channel_size"), "Channel size", 64, 65536, 2048)
     t["mux_con"] = v_int(p.get("mux_con"), "Mux connections", 1, 64, 8)
     t["mux_version"] = v_int(p.get("mux_version"), "Mux version", 1, 2, 1)
@@ -3141,6 +3856,8 @@ def build_bh(p, existing=None):
     if not svcs:
         raise ApiError("حداقل یک پورت سرویس وارد کنید")
     t["services"] = sorted(svcs, key=lambda x: (x["port"], x["type"]))
+    if preview:
+        return t
     if role == "iran":
         old_ports = set((x["port"], x["type"]) for x in (existing or {}).get("services", []))
         if not existing and port in listening("tcp"):
@@ -3149,22 +3866,7 @@ def build_bh(p, existing=None):
         for x in t["services"]:
             if (x["port"], x["type"]) not in old_ports and x["port"] in busy[x["type"]]:
                 raise ApiError("پورت %d/%s روی این سرور در حال استفاده است" % (x["port"], x["type"]))
-    if mode == "gre":
-        my_net = net30(t["gre_ip"])
-        my_dev = link_dev(name, t.get("link", "gre"))
-        for other in list_names():
-            if other == name:
-                continue
-            try:
-                o = load_tunnel(other)
-            except ApiError:
-                continue
-            if o.get("gre_ip") and is_ipv4(o["gre_ip"]) and net30(o["gre_ip"]).overlaps(my_net):
-                raise ApiError("شبکه داخلی %s با تانل %s (IP %s) تداخل دارد. برای هر تانل یک شبکه /30 جدا بدهید."
-                               % (my_net, other, o["gre_ip"]))
-        for dev, net in host_networks():
-            if dev != my_dev and net.overlaps(my_net) and net.prefixlen > 8:
-                raise ApiError("شبکه داخلی %s با اینترفیس %s (%s) روی این سرور تداخل دارد" % (my_net, dev, net))
+    _check_subnet(t)
     return t
 
 
@@ -3182,7 +3884,7 @@ def ensure_bh_cert(name, force=False):
     os.chmod(key, 0o600)
 
 
-def write_bh(t):
+def write_bh(t, *, config=None):
     need_addons(t)
     os.makedirs(BH_DIR, exist_ok=True)
     name = t["name"]
@@ -3193,23 +3895,23 @@ def write_bh(t):
     else:
         try:
             os.remove(p_gre(name, "backhaul"))
-        except OSError:
+        except FileNotFoundError:
             pass
     if t["role"] == "iran" and bh_is_tls(t["transport"]):
         ensure_bh_cert(name)
-    write_file(p_toml(name, "backhaul"), gen_bh_toml(t), 0o600)
+    write_file(p_toml(name, "backhaul"), gen_bh_toml(t) if config is None else config, 0o600)
     write_file(p_service(name, "backhaul"), gen_bh_service(name, t["mode"] == "gre"))
 
 
-def a_create_bh(p):
-    if not os.path.isfile(BH_BIN):
-        raise ApiError("هسته Backhaul نصب نیست. از تب «هسته» آن را نصب کنید.")
+def a_create_bh(p, *, staged=False):
+    if not core_ok("backhaul"):
+        raise ApiError("هسته Backhaul نصب یا قابل اجرا نیست")
     with LOCK:
         t = build_bh(p)
         check_clone(p, t)
         check_conflicts(t)
         name = t["name"]
-        if os.path.exists(p_toml(name, "rathole")) or os.path.exists(p_toml(name, "backhaul")) \
+        if name in list_names() or os.path.exists(p_toml(name, "rathole")) or os.path.exists(p_toml(name, "backhaul")) \
                 or os.path.exists(p_service(name, "backhaul")):
             raise ApiError("تانل %s از قبل وجود دارد" % name)
         log = []
@@ -3222,20 +3924,20 @@ def a_create_bh(p):
             ip = resolve_ipv4(t["remote_host"])
             log.append("%s → %s%s" % (t["remote_host"], ip or "FAILED",
                                       " (کلادفلر)" if ip and is_cf_ip(ip) else ""))
-        write_bh(t)
-        if t["mode"] == "gre":
-            rc, out = run(["/bin/bash", p_gre(name, "backhaul")])
-            log.append(link_log(name, t["link"], out))
-        run(["systemctl", "daemon-reload"])
-        rc, out = run(["systemctl", "enable", "--now", svc(name, "backhaul")])
-        if rc != 0:
-            log.append("خطای systemd: " + out.strip())
-        if t["mode"] == "gre":
-            watcher_add(name)
-        return {"name": name, "log": log}
+        with nullcontext() if staged else tunnel_change(name, "backhaul"):
+            write_bh(t)
+            if not staged and t["mode"] == "gre":
+                rc, out = run(["/bin/bash", p_gre(name, "backhaul")])
+                log.append(link_log(name, t["link"], out))
+            checked(["systemctl", "daemon-reload"])
+            if not staged:
+                _apply_state(svc(name, "backhaul"))
+            if t["mode"] == "gre":
+                watcher_add(name)
+            return {"name": name, "log": log}
 
 
-def a_update_bh(p, old):
+def a_update_bh(p, old, active=True):
     name = old["name"]
     t = build_bh(p, existing=old)
     check_conflicts(t)
@@ -3244,21 +3946,30 @@ def a_update_bh(p, old):
         old.get("gre_ip") != t["gre_ip"] or old.get("link", "gre") != t.get("link", "gre") or
         int(old.get("mtu") or 1476) != t["mtu"]))
     notes = resolve_check_ex(t, old)[2] if (t["mode"] == "gre" and gre_changed) else []
-    write_bh(t)
-    run(["systemctl", "daemon-reload"])
+    path = p_toml(name, "backhaul")
+    with open(path, encoding="utf-8") as f:
+        manual = f.read()
+    base = gen_bh_toml(old)
+    merged = _merge_config(base, manual, gen_bh_toml(t), "backhaul")
+    if manual != base and merged != manual:
+        write_file(path + ".bak", manual, 0o600)
+    write_bh(t, config=merged)
+    checked(["systemctl", "daemon-reload"])
     if gre_changed:
-        run(["systemctl", "stop", svc(name, "backhaul")])
+        checked(["systemctl", "stop", svc(name, "backhaul")])
         gre_down_all(name)
-        rc, out = run(["systemctl", "start", svc(name, "backhaul")])
+        if active:
+            _start_service(svc(name, "backhaul"), "start")
     else:
-        rc, out = run(["systemctl", "restart", svc(name, "backhaul")])
+        if active:
+            _start_service(svc(name, "backhaul"), "restart")
     if t["mode"] == "gre":
         watcher_add(name)
     else:
         watcher_remove(name)
     return {"name": name, "gre_rebuilt": gre_changed and t["mode"] == "gre",
             "log": cdn_check_log(t) if t["mode"] == "cdn" else [],
-            "warning": "\n".join(notes + ([out.strip()] if rc != 0 else []))}
+            "warning": "\n".join(notes)}
 
 
 # ---- Backhaul core
@@ -3288,16 +3999,7 @@ def install_bh_bytes(data):
         if blob is None:
             raise ApiError("داخل فایل، باینری backhaul پیدا نشد")
     elif data[:2] == b"PK":
-        try:
-            z = zipfile.ZipFile(io.BytesIO(data))
-        except zipfile.BadZipFile:
-            raise ApiError("فایل zip خراب است")
-        for n in z.namelist():
-            if os.path.basename(n).startswith("backhaul") and not n.endswith("/"):
-                blob = z.read(n)
-                break
-        if blob is None:
-            raise ApiError("داخل zip باینری backhaul پیدا نشد")
+        blob = _core_zip(data, "backhaul")
     else:
         blob = data
     if blob[:4] != b"\x7fELF":
@@ -3307,12 +4009,19 @@ def install_bh_bytes(data):
     with open(tmp, "wb") as f:
         f.write(blob)
     os.chmod(tmp, 0o755)
-    rc, out = run([tmp, "-v"], timeout=5)
-    if "Exec format" in out or "shared libraries" in out or rc == 126:
-        os.remove(tmp)
-        raise ApiError("این باینری روی این سرور اجرا نمی‌شود: " + out.strip()[:200])
-    os.replace(tmp, BH_BIN)
-    return bh_version()
+    try:
+        for flag in ("-v", "--version", "version"):
+            rc, out = run([tmp, flag], timeout=5)
+            if rc in (124, 126, 127) or rc < 0 or "Exec format" in out or "shared libraries" in out:
+                break
+            match = re.search(r"v?\d+\.\d+\.\d+", out)
+            if not rc and match:
+                os.replace(tmp, BH_BIN)
+                return match.group(0)
+        raise ApiError("تأیید نسخه Backhaul ناموفق بود (%d)" % rc)
+    finally:
+        if os.path.isfile(tmp):
+            os.remove(tmp)
 
 
 def a_bh_core_info(p):
@@ -3795,7 +4504,7 @@ def gen_service_unit(t):
             "[Install]\nWantedBy=multi-user.target\n") % (desc, body)
 
 
-def build_gen(p, existing=None):
+def build_gen(p, existing=None, *, preview=False, portable=False):
     eng = (existing or {}).get("engine") or p.get("engine")
     if eng not in GEN or GEN[eng].get("addon"):
         raise ApiError("موتور نامعتبر است")
@@ -3855,6 +4564,8 @@ def build_gen(p, existing=None):
     t["tcp_mux"] = bool(p.get("tcp_mux", True))
     t["pool"] = v_int(p.get("pool"), "Pool count", 0, 200, 8)
     t["transport"] = str(p.get("transport") or "tls")
+    if eng != "gost" and existing:
+        t["transport"] = existing.get("transport") or "tls"
     if eng == "gost" and t["transport"] not in GOST_TRANSPORTS:
         raise ApiError("ترنسپورت Gost نامعتبر است")
     t["obfs"] = str(p.get("obfs") or "").strip()
@@ -3871,21 +4582,21 @@ def build_gen(p, existing=None):
     if eng == "xray" and p.get("mptcp"):
         if mode != "direct":
             raise ApiError("MPTCP فقط در حالت مستقیم کار می‌کند (روی لینک GRE مسیر چندگانه معنی ندارد)")
-        if not mptcp_supported():
+        if not portable and not mptcp_supported():
             raise ApiError("کرنل این سرور MPTCP ندارد (لینوکس 5.6 به بالا لازم است، مثلا Ubuntu 22.04)")
         t["mptcp"] = True
         raw = p.get("mptcp_ips") or []
         if isinstance(raw, str):
             raw = re.split(r"[\s,،]+", raw)
         host_ips = set()
-        rc_, out_ = run(["ip", "-o", "-4", "addr", "show"])
+        rc_, out_ = (0, "") if portable else run(["ip", "-o", "-4", "addr", "show"])
         for line in out_.splitlines():
             mm = re.search(r"inet ([0-9.]+)/", line)
             if mm:
                 host_ips.add(mm.group(1))
         for ip in [x.strip() for x in raw if str(x).strip()]:
             v_ipv4(ip, "IP مسیر اضافه")
-            if ip not in host_ips:
+            if not portable and ip not in host_ips:
                 raise ApiError("IP %s روی این سرور نیست؛ فقط IPهای همین سرور را برای مسیرهای اضافه وارد کنید" % ip)
             if ip not in t["mptcp_ips"]:
                 t["mptcp_ips"].append(ip)
@@ -3915,6 +4626,8 @@ def build_gen(p, existing=None):
             raise ApiError("%s فقط پورت‌های tcp را پشتیبانی می‌کند (پورت %d)" % (info["label"], sp))
         if (sp, ty) in seen:
             raise ApiError("پورت %d تکراری است" % sp)
+        if eng == "icmp" and (sp, "udp" if ty == "tcp" else "tcp") in seen:
+            raise ApiError("در ICMP هر شماره پورت فقط یک بار قابل استفاده است: %d" % sp)
         if sp == port and eng != "iptables" and role == "iran":
             raise ApiError("پورت سرویس %d با پورت تانل یکی است" % sp)
         seen.add((sp, ty))
@@ -3924,6 +4637,9 @@ def build_gen(p, existing=None):
     if eng == "dnstt" and len(svcs) != 1:
         raise ApiError("هر تانل DNS فقط یک پورت سرویس (TCP) دارد؛ برای پورت دیگر یک تانل DNS دیگر با دامنه دیگر بسازید")
     t["services"] = sorted(svcs, key=lambda x: (x["port"], x["type"]))
+    if preview:
+        # Internal layer ports can be reassigned on this host during restore.
+        return t
     # busy ports
     busy = {"tcp": listening("tcp"), "udp": listening("udp")}
     old_ports = set((x["port"], x["type"]) for x in (existing or {}).get("services", []))
@@ -3950,22 +4666,7 @@ def build_gen(p, existing=None):
             if owners:
                 raise ApiError("پورت 53/udp را برنامه %s گرفته است؛ تانل DNS به این پورت نیاز دارد" % ", ".join(sorted(owners)))
     # link conflicts
-    if mode == "gre":
-        my_net = net30(t["gre_ip"])
-        my_dev = link_dev(name, t["link"])
-        for other in list_names():
-            if other == name:
-                continue
-            try:
-                o = load_tunnel(other)
-            except ApiError:
-                continue
-            if o.get("gre_ip") and is_ipv4(o["gre_ip"]) and net30(o["gre_ip"]).overlaps(my_net):
-                raise ApiError("شبکه داخلی %s با تانل %s (IP %s) تداخل دارد. برای هر تانل یک شبکه /30 جدا بدهید."
-                               % (my_net, other, o["gre_ip"]))
-        for dev, net in host_networks():
-            if dev != my_dev and net.overlaps(my_net) and net.prefixlen > 8:
-                raise ApiError("شبکه داخلی %s با اینترفیس %s (%s) روی این سرور تداخل دارد" % (my_net, dev, net))
+    _check_subnet(t)
     return t
 
 
@@ -3977,9 +4678,19 @@ META_KEYS = ("engine", "role", "port", "mode", "link", "mtu", "local_domain", "r
 def load_gen(name, eng=None):
     eng = eng or gen_engine_of(name)
     try:
-        meta = json.loads(read_file(p_meta(name, eng)) or "{}")
+        meta = json.loads(read_file(p_meta(name, eng)))
     except ValueError:
         raise ApiError("فایل تنظیمات تانل %s خراب است" % name)
+    return _parse_gen(name, eng, meta)
+
+
+def _parse_gen(name, eng, meta):
+    if not isinstance(meta, dict) or not isinstance(meta.get("services"), list) or not meta["services"]:
+        raise ApiError("فایل تنظیمات تانل %s ناقص است" % name)
+    for service in meta["services"]:
+        if not isinstance(service, dict) or service.get("type", "tcp") not in ("tcp", "udp"):
+            raise ApiError("سرویس نامعتبر در " + name)
+        v_port(service.get("port"))
     m = NAME_RE.match(name)
     t = {k: meta.get(k) for k in META_KEYS}
     t.update({"name": name, "engine": eng, "role": m.group(1), "port": int(m.group(2))})
@@ -4005,6 +4716,16 @@ def load_gen(name, eng=None):
     return t
 
 
+def _generated_extras(name, eng):
+    suffixes = {"icmp": ["quiet.sh", "run.sh"], "dnstt": ["key", "nat.sh", "pub"],
+                "hysteria": ["layers.sh"], "xray": ["mptcp.sh"]}.get(eng, [])
+    paths = [p_extra(name, eng, suffix) for suffix in suffixes]
+    if eng == "icmp":
+        paths.extend(f for f in glob.glob(p_extra(name, eng, "c*.json"))
+                     if re.fullmatch(re.escape(name) + r"\.c[0-9]{2,5}\.json", os.path.basename(f)))
+    return paths
+
+
 def write_gen(t):
     eng, name = t["engine"], t["name"]
     os.makedirs(GEN[eng]["dir"], exist_ok=True)
@@ -4016,18 +4737,16 @@ def write_gen(t):
     else:
         try:
             os.remove(p_gre(name, eng))
-        except OSError:
+        except FileNotFoundError:
             pass
     if eng == "hysteria" and t["role"] == "kharej":
         ensure_gen_cert(name, eng)
     need_addons(t)
-    for f in glob.glob(os.path.join(GEN[eng]["dir"], name + ".*")):
-        if not f.endswith((".meta.json", ".crt", ".key")) or (eng == "dnstt" and f.endswith(".key")):
-            if f != p_cfg(name, eng):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+    for f in _generated_extras(name, eng):
+        try:
+            os.remove(f)
+        except FileNotFoundError:
+            pass
     if eng == "dnstt":
         k = dnstt_keys(t["token"])
         if t["role"] == "kharej":
@@ -4056,11 +4775,11 @@ def ipt_watch_set(name, on):
     tag = "# rp-ipt-%s" % name
     lines = cron_remove_tag(cron_lines(), tag)
     if on:
-        lines.append("*/5 * * * * /bin/bash %s watch >/dev/null 2>&1 %s" % (p_cfg(name, "iptables"), tag))
+        lines.append(_watch_job(name, True))
     cron_set(lines)
 
 
-def a_create_gen(p):
+def a_create_gen(p, *, staged=False):
     eng = p.get("engine")
     info = GEN.get(eng)
     if not info:
@@ -4068,7 +4787,7 @@ def a_create_gen(p):
     if eng == "iptables":
         if not shutil.which("iptables"):
             raise ApiError("iptables روی این سرور نصب نیست: apt install iptables")
-    elif not all(os.path.isfile(gen_bin(eng, b)) for b in info["bins"]):
+    elif not core_ok(eng):
         raise ApiError("هسته %s نصب نیست. از تب «هسته» آن را نصب کنید." % info["label"])
     with LOCK:
         t = build_gen(p)
@@ -4084,23 +4803,24 @@ def a_create_gen(p):
         elif t["remote_host"]:
             ip = resolve_ipv4(t["remote_host"])
             log.append("%s → %s" % (t["remote_host"], ip or "FAILED"))
-        write_gen(t)
-        if t["mode"] == "gre":
-            rc, out = run(["/bin/bash", p_gre(name, eng)])
-            log.append(link_log(name, t["link"], out))
-            watcher_add(name)
-        run(["systemctl", "daemon-reload"])
-        rc, out = run(["systemctl", "enable", "--now", svc(name, eng)], timeout=60)
-        if rc != 0:
-            log.append("خطای systemd: " + out.strip())
-        if eng == "iptables":
-            ipt_watch_set(name, t["role"] == "iran" and t["mode"] == "direct")
-        if eng == "xray" and t["role"] == "iran":
-            log.append("کلید عمومی REALITY (خودکار از توکن ساخته می‌شود؛ لازم نیست کپی کنید): " + xray_keys(t["token"])["public"])
-        return {"name": name, "log": log}
+        with nullcontext() if staged else tunnel_change(name, eng):
+            write_gen(t)
+            if not staged and t["mode"] == "gre":
+                rc, out = run(["/bin/bash", p_gre(name, eng)])
+                log.append(link_log(name, t["link"], out))
+            if t["mode"] == "gre":
+                watcher_add(name)
+            checked(["systemctl", "daemon-reload"])
+            if not staged:
+                _apply_state(svc(name, eng))
+            if eng == "iptables":
+                ipt_watch_set(name, t["role"] == "iran" and t["mode"] == "direct")
+            if eng == "xray" and t["role"] == "iran":
+                log.append("کلید عمومی REALITY (خودکار از توکن ساخته می‌شود؛ لازم نیست کپی کنید): " + xray_keys(t["token"])["public"])
+            return {"name": name, "log": log}
 
 
-def a_update_gen(p, old):
+def a_update_gen(p, old, active=True):
     name, eng = old["name"], old["engine"]
     t = build_gen(p, existing=old)
     check_conflicts(t)
@@ -4108,16 +4828,19 @@ def a_update_gen(p, old):
         old.get("local_domain") != t["local_domain"] or old.get("remote_domain") != t["remote_domain"] or
         old.get("gre_ip") != t["gre_ip"] or old.get("link") != t["link"] or int(old.get("mtu") or 0) != t["mtu"]))
     notes = resolve_check_ex(t, old)[2] if (t["mode"] == "gre" and link_changed) else []
-    if eng == "iptables":
-        run(["systemctl", "stop", svc(name, eng)], timeout=40)
+    # Stop while the old unit still has its original cleanup files.
+    if eng == "iptables" or (eng == "icmp" and old.get("icmp_quiet")) or hy_layered(old):
+        checked(["systemctl", "stop", svc(name, eng)], timeout=40)
     write_gen(t)
-    run(["systemctl", "daemon-reload"])
+    checked(["systemctl", "daemon-reload"])
     if link_changed:
-        run(["systemctl", "stop", svc(name, eng)], timeout=40)
+        checked(["systemctl", "stop", svc(name, eng)], timeout=40)
         gre_down_all(name)
-        rc, out = run(["systemctl", "start", svc(name, eng)], timeout=60)
+        if active:
+            _start_service(svc(name, eng), "start")
     else:
-        rc, out = run(["systemctl", "restart", svc(name, eng)], timeout=60)
+        if active:
+            _start_service(svc(name, eng), "restart")
     if t["mode"] == "gre":
         watcher_add(name)
     else:
@@ -4125,7 +4848,7 @@ def a_update_gen(p, old):
     if eng == "iptables":
         ipt_watch_set(name, t["role"] == "iran" and t["mode"] == "direct")
     return {"name": name, "gre_rebuilt": link_changed and t["mode"] == "gre",
-            "warning": "\n".join(notes + ([out.strip()] if rc != 0 else []))}
+            "warning": "\n".join(notes)}
 
 
 # ---- cores for generic engines
@@ -4149,7 +4872,7 @@ def gen_version(eng):
 
 def _pick_members(names, wanted):
     found = {}
-    for n in names:
+    for n in sorted(names, key=lambda path: (os.path.basename(path) not in wanted, path.count("/"), path)):
         base = os.path.basename(n)
         for w in wanted:
             if base == w or (len(wanted) == 1 and base.startswith(w) and not base.endswith((".md", ".txt", ".dat", ".json", ".toml", ".yaml", ".zip", ".gz", ".ini", ".service"))):
@@ -4188,20 +4911,50 @@ def install_gen_bytes(eng, data, filename=""):
         blobs[target] = data
     if not blobs:
         raise ApiError("داخل فایل، باینری %s پیدا نشد" % " / ".join(wanted))
-    os.makedirs(GEN[eng]["dir"], exist_ok=True)
-    for w, blob in blobs.items():
-        if blob[:4] != b"\x7fELF":
-            raise ApiError("%s یک باینری لینوکس (ELF) نیست" % w)
-        dst = gen_bin(eng, w)
-        tmp = dst + ".new"
-        with open(tmp, "wb") as f:
-            f.write(blob)
-        os.chmod(tmp, 0o755)
-        rc, out = run([tmp, "-h"], timeout=5)
-        if "Exec format" in out or "shared libraries" in out or rc == 126:
-            os.remove(tmp)
-            raise ApiError("%s روی این سرور اجرا نمی‌شود: %s" % (w, out.strip()[:200]))
-        os.replace(tmp, dst)
+    directory = GEN[eng]["dir"]
+    os.makedirs(directory, exist_ok=True)
+    # Stage on the destination filesystem. Hard links keep old executables alive
+    # without reading a second copy of every core into RAM.
+    tmpdir = tempfile.mkdtemp(prefix=".update-", dir=directory)
+    keep = False
+    try:
+        originals = {}
+        for w, blob in blobs.items():
+            if blob[:4] != b"\x7fELF":
+                raise ApiError("%s یک باینری لینوکس (ELF) نیست" % w)
+            tmp = os.path.join(tmpdir, w)
+            _write_bytes(tmp, blob, 0o755)
+            rc, out = run([tmp, "-h"], timeout=5)
+            # Some CLIs return a usage status for -h. Never accept signals or silent errors.
+            usage = rc in (1, 2) and any(k in out.lower() for k in ("usage", "help", "options:", "flags:"))
+            if "Exec format" in out or "shared libraries" in out or (rc != 0 and not usage):
+                raise ApiError("%s روی این سرور اجرا نمی‌شود: %s" % (w, out.strip()[:200]))
+            dst = gen_bin(eng, w)
+            if os.path.exists(dst):
+                originals[w] = tmp + ".old"
+                os.link(dst, originals[w])
+        installed = []
+        try:
+            for w in blobs:
+                os.replace(os.path.join(tmpdir, w), gen_bin(eng, w))
+                installed.append(w)
+        except OSError as exc:
+            errors = []
+            for w in reversed(installed):
+                try:
+                    if w in originals:
+                        os.replace(originals[w], gen_bin(eng, w))
+                    else:
+                        os.unlink(gen_bin(eng, w))
+                except OSError as error:
+                    errors.append(str(error))
+            if errors:
+                keep = True
+                raise ApiError("بازگردانی هسته ناقص است، فایل‌ها در %s: %s" % (tmpdir, errors)) from exc
+            raise ApiError("جایگزینی هسته لغو شد: %s" % exc) from exc
+    finally:
+        if not keep:
+            shutil.rmtree(tmpdir, ignore_errors=True)
     missing = [w for w in wanted if not os.path.isfile(gen_bin(eng, w))]
     return {"version": gen_version(eng), "installed": sorted(blobs), "missing": missing}
 
@@ -4299,30 +5052,42 @@ def a_core_remove(p):
     else:
         raise ApiError("موتور نامعتبر است")
     with LOCK:
+        if _pending_move():
+            raise ApiError("قبل از حذف هسته، بازیابی تغییر پورت را کامل کنید")
         users = [n for n in list_names() if engine_of(n) == eng]
         if GEN.get(eng, {}).get("addon"):
             users = []
             for n in list_names():
                 try:
                     t = load_tunnel(n)
-                except ApiError:
-                    continue
+                except ApiError as exc:
+                    raise ApiError("وابستگی تانل قابل بررسی نیست: " + n) from exc
                 if (eng == "amneziawg" and t.get("mode") == "gre" and t.get("link") == "awg") or \
                         (eng == "udpspeeder" and t.get("fec")) or (eng == "phantun" and t.get("faketcp")):
                     users.append(n)
         if users:
             raise ApiError("این هسته را تانل‌های %s استفاده می‌کنند؛ اول آن تانل‌ها را حذف کنید" % "، ".join(users))
         if eng == "xray":
-            cu = [m["name"] for m in cl_all() if m["type"] == "v2ray" or m.get("socks_port")]
+            errors = []
+            cu = [m["name"] for m in cl_all(errors) if m["type"] == "v2ray" or m.get("socks_port")]
+            if errors:
+                raise ApiError("حذف هسته متوقف شد. " + " | ".join(errors))
+            if any(os.path.isfile(cl_path(name, f)) for name in cl_names()
+                   for f in ("xray.json", "gw.json")) and not cu:
+                raise ApiError("فایل وابسته به Xray در کلاینت‌ها پیدا شد")
             if cu:
                 raise ApiError("این هسته را کلاینت‌های %s (V2Ray یا پورت SOCKS) استفاده می‌کنند؛ اول آن کلاینت‌ها را حذف کنید" % "، ".join(cu))
-        removed = 0
+        removed, errors = 0, []
         for f in files:
             try:
                 os.remove(f)
                 removed += 1
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append("%s (%s)" % (os.path.basename(f), exc))
+        if errors:
+            raise ApiError("حذف هسته کامل نشد، فایل‌های باقی‌مانده: " + "، ".join(errors))
     if not removed:
         raise ApiError("هسته‌ای برای حذف پیدا نشد")
     return {"removed": removed}
@@ -4357,8 +5122,10 @@ def a_gen_core_download(p):
 # Backups contain ONLY tunnel configs (no core binaries): cores differ per server/arch and are
 # installed from the «هسته» tab. Before restoring, every selected tunnel is checked for its core.
 BK_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,100}\.tar\.gz$")
-BK_MEMBER_RE = re.compile(r"^(manifest\.json|tunnels/(iran|kharej)\d{2,5}\.meta\.json|tunnels/(iran|kharej)\d{2,5}\.toml|tunnels/gre-(iran|kharej)\d{2,5}\.sh)$")
-BK_MAX_MEMBERS = 5000
+BK_MEMBER_RE = re.compile(r"^(manifest\.json|tunnels/(iran|kharej)\d{2,5}\.(?:meta\.json|raw|pending)|tunnels/(iran|kharej)\d{2,5}\.toml|tunnels/gre-(iran|kharej)\d{2,5}\.sh)$")
+BK_MAX_MEMBERS = 10001
+BK_MAX_FILE = 2 * 1024 * 1024
+BK_MAX_BYTES = 80 * 1024 * 1024
 ENGINE_LABELS = {"rathole": "Rathole", "backhaul": "Backhaul"}
 
 
@@ -4366,16 +5133,20 @@ def engine_label(eng):
     return GEN[eng]["label"] if eng in GEN else ENGINE_LABELS.get(eng, str(eng))
 
 
+def _executable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def core_ok(eng):
     """Is everything this engine needs installed on this server?"""
     if eng == "rathole":
-        return os.path.isfile(CORE_BIN)
+        return _executable(CORE_BIN)
     if eng == "backhaul":
-        return os.path.isfile(BH_BIN)
+        return _executable(BH_BIN)
     if eng == "iptables":
         return bool(shutil.which("iptables"))
     if eng in GEN:
-        return all(os.path.isfile(gen_bin(eng, b)) for b in GEN[eng]["bins"])
+        return all(_executable(gen_bin(eng, b)) for b in GEN[eng]["bins"])
     return False
 
 
@@ -4383,36 +5154,104 @@ def existing_engine(name):
     return engine_of(name) if name in list_names() else None
 
 
-def make_backup():
-    """Build a .tar.gz in memory with the configs of all tunnels (never core binaries)."""
+def _backup_entries(n, eng, item):
+    entries = []
+
+    def include(arcname, data):
+        if not data.strip():
+            raise ApiError("بکاپ ناقص است، فایل خالی یا ناخوانا: " + arcname)
+        entries.append((arcname, data))
+
+    if eng in GEN:
+        meta = read_file(p_meta(n, eng))
+        include("tunnels/%s.meta.json" % n, meta.encode())
+        t = load_gen(n, eng)
+        if eng != "iptables":
+            raw = read_file(p_cfg(n, eng))
+            if not raw:
+                raise ApiError("کانفیگ خالی یا ناخوانا: " + n)
+            try:
+                custom = raw != gen_engine_config(t)
+            except (KeyError, TypeError, ValueError, ApiError):
+                custom = True
+            edits = [raw] if custom else []
+            for suffix in (".pending", ".pending.next"):
+                try:
+                    with open(p_cfg(n, eng) + suffix, encoding="utf-8") as handle:
+                        pending = handle.read()
+                except FileNotFoundError:
+                    continue
+                if not pending.strip():
+                    raise ApiError("نسخه معلق خالی است: " + n)
+                if pending not in edits:
+                    edits.append(pending)
+            if len(edits) > 2:
+                raise ApiError("پیش از بکاپ نسخه‌های معلق را بررسی کنید: " + n)
+            for ext, text in zip(("raw", "pending"), edits):
+                include("tunnels/%s.%s" % (n, ext), text.encode())
+                item["custom" if ext == "raw" else "pending"] = True
+    else:
+        toml = read_file(p_toml(n, eng))
+        include("tunnels/%s.toml" % n, toml.encode())
+        path = p_gre(n, eng)
+        if (eng == "rathole" and 'type = "websocket"' not in toml) or os.path.exists(path) or re.search(r"^# panel-link: *gre", toml, re.M):
+            include("tunnels/gre-%s.sh" % n, read_file(path).encode())
+    if eng == "rathole" and 'type = "websocket"' in toml:
+        raise ApiError("CDN قدیمی Rathole قابل بازیابی نیست: " + n)
+    _backup_tunnel(n, eng, dict(entries), local=True)
+    return entries
+
+
+def make_backup(selected=None):
+    """Strict full backup, or a scoped recovery snapshot before replacing selected tunnels."""
+    if selected is None and _pending_move():
+        raise ApiError("قبل از بکاپ کامل، بازیابی تغییر پورت را تکمیل کنید")
     manifest = {"type": "netifay-backup", "version": VERSION, "format": 2, "created": int(time.time()),
                 "hostname": socket.gethostname(), "tunnels": []}
     buf = io.BytesIO()
     now = int(time.time())
+    names = list_names(strict=True)
+    if selected is not None:
+        names = [name for name in names if name in selected]
+    lines = cron_lines() if names else []
+    states = unit_states([svc(name) for name in names if os.path.isfile(p_service(name))])
+    count = size = 0
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         def add(arcname, data):
+            nonlocal count, size
+            count += 1
+            size += len(data)
+            if count > BK_MAX_MEMBERS or size > BK_MAX_BYTES or len(data) > BK_MAX_FILE:
+                raise ApiError("حجم یا تعداد فایل‌ها بیش از ظرفیت بازیابی است")
             ti = tarfile.TarInfo(arcname)
             ti.size = len(data)
             ti.mtime = now
             ti.mode = 0o600
             tar.addfile(ti, io.BytesIO(data))
-        for n in list_names():
+        for n in names:
             eng = engine_of(n)
-            if eng in GEN:
-                meta = read_file(p_meta(n, eng))
-                if not meta:
-                    continue
-                add("tunnels/%s.meta.json" % n, meta.encode())
-            else:
-                toml = read_file(p_toml(n, eng))
-                if not toml:
-                    continue
-                add("tunnels/%s.toml" % n, toml.encode())
-                g = read_file(p_gre(n, eng))
-                if g:
-                    add("tunnels/gre-%s.sh" % n, g.encode())
-            manifest["tunnels"].append({"name": n, "engine": eng, "restart_cron": restart_cron_get(n)})
+            item = {"name": n, "engine": eng, "restart_cron": restart_cron_get(n, lines)}
+            unit = svc(n, eng)
+            if os.path.isfile(p_service(n, eng)):
+                item["state"] = _stable_state(unit, states)
+            if item["restart_cron"] not in CRON_CHOICES:
+                raise ApiError("زمان‌بندی سفارشی %s قابل بازیابی نیست؛ ابتدا یک بازه پشتیبانی‌شده انتخاب کنید" % n)
+            try:
+                entries = _backup_entries(n, eng, item)
+            except (ApiError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+                if selected is None:
+                    raise
+                # Preserve damaged inputs verbatim for manual recovery, never as usable configs.
+                manifest.setdefault("damaged", []).append(n)
+                for path, (data, _) in _snapshot(n, eng)[0].items():
+                    add("recovery/%s/%s" % (n, os.path.basename(path)), data)
+                continue
+            for arcname, data in entries:
+                add(arcname, data)
+            manifest["tunnels"].append(item)
         add("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False).encode())
+    if buf.tell() > 20 * 1024 * 1024:
+        raise ApiError("حجم بکاپ از سقف ۲۰ مگابایت آپلود بیشتر است")
     return buf.getvalue(), manifest
 
 
@@ -4426,11 +5265,7 @@ def _bk_store(prefix, data):
         i += 1
         fn = "%s_%d.tar.gz" % (base, i)
     path = os.path.join(BACKUP_DIR, fn)
-    tmp = path + ".part"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _write_bytes(path, data, 0o600)
     return fn
 
 
@@ -4457,15 +5292,18 @@ def read_backup(data):
     files, has_core = {}, False
     try:
         with tar:
-            count = 0
+            count = size = 0
             for m in tar:
                 count += 1
                 if count > BK_MAX_MEMBERS:
                     raise ApiError("فایل بکاپ بیش از حد بزرگ/عجیب است")
                 if m.name.startswith("core/"):
                     has_core = True
-                if not m.isfile() or not BK_MEMBER_RE.match(m.name) or m.size > 2 * 1024 * 1024:
+                if not m.isfile() or not BK_MEMBER_RE.match(m.name):
                     continue  # cores, links, paths outside the layout... are ignored
+                size += m.size
+                if m.size > BK_MAX_FILE or size > BK_MAX_BYTES or m.name in files:
+                    raise ApiError("فایل بکاپ تکراری یا بیش از حد بزرگ است")
                 files[m.name] = tar.extractfile(m).read()
     except (tarfile.TarError, OSError, EOFError, zlib.error):
         raise ApiError("فایل بکاپ ناقص یا خراب است")
@@ -4486,9 +5324,20 @@ def read_backup(data):
             continue
         seen.add(name)
         eng = it.get("engine") or "rathole"            # very old backups had only rathole
-        if eng not in ("rathole", "backhaul") and eng not in GEN:
+        if eng not in ("rathole", "backhaul") and eng not in ENGINES:
             eng = "?"
-        items.append({"name": name, "engine": eng, "restart_cron": str(it.get("restart_cron") or "")})
+        if it.get("custom") and not files.get("tunnels/%s.raw" % name):
+            raise ApiError("نسخه ویرایش دستی در بکاپ نیست: " + name)
+        if it.get("pending") and not files.get("tunnels/%s.pending" % name):
+            raise ApiError("نسخه دوم در بکاپ نیست: " + name)
+        if "tunnels/%s.pending" % name in files and not files.get("tunnels/%s.raw" % name):
+            raise ApiError("نسخه اول در بکاپ نیست: " + name)
+        state = it.get("state")
+        if state is not None and (not isinstance(state, dict) or
+                                  any(type(state.get(k)) is not bool for k in ("active", "enabled"))):
+            raise ApiError("وضعیت سرویس در بکاپ نامعتبر است: " + name)
+        items.append({"name": name, "engine": eng, "restart_cron": str(it.get("restart_cron") or ""),
+                      "state": state})
     man["tunnels"] = items
     man["_has_core"] = has_core
     return man, files
@@ -4500,20 +5349,97 @@ def bk_has_files(item, files):
     return "tunnels/%s.toml" % item["name"] in files
 
 
+def _backup_tunnel(name, eng, files, *, local=False):
+    try:
+        t = _parse_archive_config(name, eng, files, portable=local)
+        _listener_ports(t)
+        if not local:
+            need_addons(t)
+        return t
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ApiError("مقادیر تنظیمات تانل %s نامعتبر است" % name) from exc
+
+
+def _parse_archive_config(name, eng, files, *, portable=False):
+    """Read archived values using the same parsers as the dashboard, without live file fallback."""
+    prefix = "tunnels/" + name
+    if eng in GEN:
+        meta = json.loads(files[prefix + ".meta.json"].decode("utf-8"))
+        if not isinstance(meta, dict):
+            raise ApiError("فایل تنظیمات خراب است")
+        match = NAME_RE.match(name)
+        meta.update(engine=eng, role=match.group(1), port=int(match.group(2)))
+        t = build_gen(meta, preview=True, portable=portable)
+    else:
+        text = files[prefix + ".toml"].decode("utf-8")
+        script = files.get("tunnels/gre-%s.sh" % name, b"").decode("utf-8")
+        t = (_parse_bh if eng == "backhaul" else _parse_rathole)(name, text, script)
+        t["engine"] = eng
+        if eng == "backhaul" and (t["mode"] == "gre") != bool(script):
+            raise ApiError("حالت Backhaul با فایل لینک مطابقت ندارد: " + name)
+        if t["mode"] == "gre":
+            if not script:
+                raise ApiError("فایل لینک در بکاپ نیست")
+            v_host(t["local_domain"], "دامنه این سرور")
+            v_host(t["remote_domain"], "دامنه سرور مقابل")
+            v_ipv4(t["gre_ip"], "IP داخلی")
+            v_int(t["mtu"], "MTU", 576, 9000)
+    return t
+
+
+def _check_restore_ports(t, busy, exempt=()):
+    for port, proto, kind in _listener_ports(t):
+        if (port, proto) in exempt or port not in busy[proto]:
+            continue
+        if t["engine"] == "dnstt" and kind == "DNS":
+            if not (_listen_procs("udp").get(port, set()) - {"systemd-resolve", "?"}):
+                continue
+        raise ApiError("پورت %d/%s روی این سرور در حال استفاده است" % (port, proto))
+
+
+def _restore_reservations(existing):
+    reserved = {key: {name} for key, name in _move_ports().items()}
+    for other in existing:
+        tunnel = _reservation_config(other)
+        if not tunnel:
+            continue
+        if tunnel.get("damaged") and not tunnel["services"]:
+            reserved.setdefault(None, set()).add(other)
+        for port, proto, _ in _listener_ports(tunnel):
+            reserved.setdefault((port, proto), set()).add(other)
+    for port in _site_ports():
+        reserved.setdefault((port, "tcp"), set()).add("Nginx")
+    if CONF.get("port"):
+        reserved.setdefault((int(CONF["port"]), "tcp"), set()).add("NETIFAY")
+    for key, client in _client_ports().items():
+        reserved.setdefault(key, set()).add("کلاینت " + client)
+    return reserved
+
+
 def plan_restore(man, files):
     """Per-tunnel preview: what will happen if it is restored on THIS server."""
     out = []
+    inventory = reservations = None
+    peers, cache = {}, {}
+    singles = {}
+    existing = set(list_names())
+    busy = {proto: listening(proto) for proto in ("tcp", "udp")}
     for it in man["tunnels"]:
         name, eng = it["name"], it["engine"]
         r = {"name": name, "engine": eng, "label": engine_label(eng), "core": False,
              "exists": None, "status": "ok", "msg": ""}
-        ex = existing_engine(name)
+        ex = engine_of(name) if name in existing else None
+        r["custom"] = "tunnels/%s.raw" % name in files
         if ex:
             r["exists"] = ex
         if eng == "?":
             r.update(status="bad", msg="موتور این تانل برای این نسخه پنل ناشناخته است")
+        elif it.get("restart_cron", "") not in CRON_CHOICES:
+            r.update(status="bad", msg="زمان‌بندی سفارشی پشتیبانی نمی‌شود")
         elif not bk_has_files(it, files):
             r.update(status="bad", msg="فایل تنظیمات این تانل داخل بکاپ نیست")
+        elif eng == "rathole" and b'type = "websocket"' in files["tunnels/%s.toml" % name]:
+            r.update(status="bad", msg="CDN قدیمی Rathole باید با Backhaul بازسازی شود")
         elif ex and ex != eng:
             r.update(status="taken", msg="تانل %s با موتور %s روی این سرور هست؛ برای بازیابی، اول آن را حذف کنید"
                      % (name, engine_label(ex)))
@@ -4521,8 +5447,57 @@ def plan_restore(man, files):
             r["core"] = core_ok(eng)
             if not r["core"]:
                 r.update(status="nocore", msg="هسته %s روی این سرور نصب نیست" % engine_label(eng))
-            elif ex:
-                r.update(status="replace", msg="تانل فعلی با همین نام جایگزین می‌شود")
+            else:
+                try:
+                    candidate = _backup_tunnel(name, eng, files)
+                    singleton = eng in ("icmp", "dnstt") and candidate["role"] == "kharej"
+                    if singleton:
+                        others = [k for k in existing if k != name and k.startswith("kharej") and engine_of(k) == eng]
+                        if others or eng in singles:
+                            raise ApiError("نمونهٔ سمت خارج از قبل وجود دارد: " + eng)
+                    if candidate.get("mode") == "gre":
+                        for key in existing - {name}:
+                            if key not in peers:
+                                peers[key] = _reservation_config(key)
+                        for key, peer in peers.items():
+                            if key != name and peer and same_pair_link(candidate, peer, cache):
+                                raise ApiError("تداخل مقصد لینک با " + key)
+                    exempt = set()
+                    if ex:
+                        try:
+                            exempt = {(p, pr) for p, pr, _ in _listener_ports(load_tunnel(name))}
+                        except ApiError:
+                            # A damaged local config can still be repaired. Recheck after stopping it.
+                            exempt = {(p, pr) for p, pr, _ in _listener_ports(candidate)}
+                        r.update(status="replace", msg="تانل فعلی با همین نام جایگزین می‌شود")
+                    _check_restore_ports(candidate, busy, exempt)
+                    proposed = {(p, pr) for p, pr, _ in _listener_ports(candidate)}
+                    if proposed and reservations is None:
+                        reservations = _restore_reservations(existing)
+                    unknown = (reservations or {}).get(None, set()) - {name}
+                    if unknown:
+                        raise ApiError("رزرو پورت نامشخص است: " + ", ".join(sorted(unknown)))
+                    for key in proposed:
+                        owners = reservations.get(key, set()) - {name}
+                        if owners:
+                            raise ApiError("پورت %d/%s رزرو شده است: %s" %
+                                           (key[0], key[1], ", ".join(sorted(owners))))
+                    if candidate.get("mode") == "gre":
+                        if inventory is None:
+                            inventory = _subnet_inventory(sorted(existing))
+                        _check_subnet(candidate, inventory)
+                        ip = candidate["gre_ip"]
+                        inventory[0].setdefault(net30(ip), {})[name] = ip
+                    if singleton:
+                        singles[eng] = name
+                    if candidate.get("mode") == "gre":
+                        peers[name] = candidate
+                    for key in proposed:
+                        reservations.setdefault(key, set()).add(name)
+                except ApiError as exc:
+                    r.update(status="bad", msg=str(exc))
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+                    r.update(status="bad", msg="مقادیر تنظیمات داخل بکاپ معتبر نیست")
         out.append(r)
     return out
 
@@ -4533,7 +5508,9 @@ def _tunnel_files(name, eng):
     if eng == "backhaul":
         files += list(p_bh_cert(name))
     if eng in GEN:
-        files += [p_meta(name, eng)] + list(gen_cert_paths(name, eng)) + glob.glob(os.path.join(GEN[eng]["dir"], name + ".*"))
+        cfg = p_cfg(name, eng)
+        files += [p_meta(name, eng), cfg + ".pending", cfg + ".pending.next"]
+        files += list(gen_cert_paths(name, eng)) + _generated_extras(name, eng)
     return list(dict.fromkeys(files))
 
 
@@ -4542,18 +5519,23 @@ def _remove_tunnel(name):
     eng = engine_of(name)
     unit = svc(name, eng)
     files = _tunnel_files(name, eng)
-    run(["systemctl", "disable", "--now", unit], timeout=40)
+    lines = cron_lines()
+    if os.path.isfile(p_service(name, eng)):
+        checked(["systemctl", "disable", "--now", unit])
+    else:
+        status = unit_states([unit]).get(unit, {})
+        if status.get("ActiveState") not in ("inactive", "failed"):
+            raise ApiError("توقف سرویس بدون فایل واحد قابل تایید نیست: " + unit)
     if eng == "iptables":
-        run(["/bin/bash", p_cfg(name, eng), "stop"])
-        ipt_watch_set(name, False)
+        checked(["/bin/bash", p_cfg(name, eng), "stop"])
+    for tag in ("#" + unit, "# gre-rathole-" + name, "# rp-ipt-" + name):
+        lines = cron_remove_tag(lines, tag)
+    cron_set(lines)
     for f in files:
         try:
             os.remove(f)
-        except OSError:
+        except FileNotFoundError:
             pass
-    lines = cron_remove_tag(cron_lines(), "#" + unit)
-    lines = cron_remove_tag(lines, "# gre-rathole-%s" % name)
-    cron_set(lines)
     gre_down_all(name)
 
 
@@ -4594,7 +5576,7 @@ def restore_rathole(name, toml, gre, item):
     gip = v_ipv4(g.get("GRE_LOCAL_IP"), "IP داخلی")
     mtu = v_int(g.get("MTU"), "MTU", 576, 9000, 1476)
     if os.path.exists(p_service(name, "rathole")):
-        run(["systemctl", "stop", svc(name, "rathole")], timeout=40)
+        checked(["systemctl", "stop", svc(name, "rathole")], timeout=40)
     gre_down_all(name)
     os.makedirs(CORE_DIR, exist_ok=True)
     write_file(p_toml(name, "rathole"), toml, 0o600)
@@ -4609,13 +5591,28 @@ def restore_rathole(name, toml, gre, item):
 
 
 def restore_backup(data, opts):
+    with LOCK:
+        return _restore_backup(data, opts)
+
+
+def _restore_backup(data, opts):
     man, files = read_backup(data)
     only = opts.get("only")
     only = set(str(x) for x in only) if isinstance(only, list) else None
-    plan = {r["name"]: r for r in plan_restore(man, files)}
     chosen = [it for it in man["tunnels"] if only is None or it["name"] in only]
     if not chosen:
         raise ApiError("هیچ تانلی برای بازیابی انتخاب نشده است")
+    _guard_move(*(it["name"] for it in chosen))
+    if "preview" in opts:
+        expected = opts["preview"]
+        if not isinstance(expected, dict) or expected.get("archive") != hashlib.sha256(data).hexdigest():
+            raise ApiError("فایل بکاپ تغییر کرده است. پیش‌نمایش را دوباره باز کنید")
+        targets = expected.get("targets")
+        current = _target_revisions(chosen)
+        if not isinstance(targets, dict) or any(
+                targets.get(name) != revision for name, revision in current.items()):
+            raise ApiError("مقصد بازیابی تغییر کرده است. دوباره پیش‌نمایش را بررسی و تأیید کنید")
+    plan = {r["name"]: r for r in plan_restore(dict(man, tunnels=chosen), files)}
     # 1) refuse up-front if any selected tunnel cannot be restored — nothing is changed on the server
     nocore = {}
     problems = []
@@ -4633,48 +5630,54 @@ def restore_backup(data, opts):
         raise ApiError("این تانل‌ها قابل بازیابی نیستند (هیچ تغییری اعمال نشد): " + " | ".join(problems) +
                        ". آن‌ها را از انتخاب بردارید.")
     log, restored, failed = [], [], []
-    with LOCK:
-        snap_data, _ = make_backup()
-        snap = _bk_store("auto-before-restore", snap_data)
-        log.append("بکاپ خودکار از وضعیت فعلی: " + snap)
-        snap_man, snap_files = read_backup(snap_data)
-        snap_items = {it["name"]: it for it in snap_man["tunnels"]}
-        for it in chosen:
-            name, eng = it["name"], it["engine"]
-            existed = name in snap_items
-            try:
+    snap_data, snapshot = make_backup(selected={it["name"] for it in chosen})
+    read_backup(snap_data)
+    snap = _bk_store("auto-before-restore", snap_data)
+    log.append("بکاپ خودکار تانل‌های انتخاب‌شده: " + snap)
+    if snapshot.get("damaged"):
+        log.append("فایل‌های ناقص در پوشه recovery بکاپ نگهداری شدند: " + ", ".join(snapshot["damaged"]))
+    for it in chosen:
+        name, eng = it["name"], it["engine"]
+        try:
+            with tunnel_change(name, eng) as (_, _, prior):
+                state = it.get("state") or prior or {"enabled": True, "active": True}
                 restore_one(name, eng, it, files)
-                check_conflicts(load_tunnel(name))
-                restored.append(name)
-            except Exception as e:  # noqa — any failure: undo this tunnel, keep going
-                msg = str(e) if isinstance(e, ApiError) else "خطای داخلی: %s" % e
-                try:
-                    if name in list_names():
-                        _remove_tunnel(name)
-                    if existed:
-                        old = snap_items[name]
-                        restore_one(name, old["engine"], old, snap_files)
-                        restored.append(name)
-                        msg += " — نسخه قبلی همین تانل برگردانده شد"
-                except Exception as e2:  # noqa
-                    msg += " — برگرداندن نسخه قبلی هم ناموفق بود (%s)؛ از بکاپ خودکار استفاده کنید" % e2
-                failed.append(name)
-                log.append("%s: بازیابی نشد، %s" % (name, msg))
-        run(["systemctl", "daemon-reload"])
-        for name in restored:
-            rc, out = run(["systemctl", "enable", "--now", svc(name)], timeout=60)
-            if name not in failed:
-                log.append("%s (%s): %s" % (name, engine_label(engine_of(name)),
-                                           "بازیابی و اجرا شد" if rc == 0 else "بازیابی شد ولی اجرا نشد: " + out.strip()[:300]))
-    if not [n for n in restored if n not in failed]:
+                if eng in ENGINES and eng != "iptables":
+                    for ext, suffix in (("raw", ".pending"), ("pending", ".pending.next")):
+                        path = p_cfg(name, eng) + suffix
+                        manual = files.get("tunnels/%s.%s" % (name, ext))
+                        if manual:
+                            write_file(path, manual.decode("utf-8"), 0o600)
+                        elif os.path.isfile(path):
+                            os.remove(path)
+                    if "tunnels/%s.pending" % name in files:
+                        log.append(name + " — دو نسخه دستی برای بررسی به ترتیب ذخیره شدند")
+                restored_config = load_tunnel(name)
+                _check_subnet(restored_config)
+                check_conflicts(restored_config)
+                # The previous unit and link have now stopped. No old port is exempt.
+                _check_restore_ports(restored_config, {pr: listening(pr) for pr in ("tcp", "udp")})
+                checked(["systemctl", "daemon-reload"])
+                _apply_state(svc(name, eng), state)
+            restored.append(name)
+            status = "بازیابی و اجرا شد" if state["active"] else "بازیابی شد و خاموش ماند"
+            log.append("%s (%s): %s" % (name, engine_label(eng), status))
+            if plan[name]["custom"]:
+                log.append("%s: نسخه دستی داخل فایل بکاپ در tunnels/%s.raw است. قبل از اعمال در ویرایش مستقیم بررسی کنید." % (name, name))
+        except Exception as exc:
+            failed.append(name)
+            log.append("%s: بازیابی نشد، %s" % (name, exc))
+    if not restored:
         log.append("هیچ تانلی بازیابی نشد")
-    return {"log": log, "restored": [n for n in restored if n not in failed], "failed": failed, "snapshot": snap}
+    return {"log": log, "restored": restored, "failed": failed, "snapshot": snap}
 
 
 def restore_bh(name, toml, gre, item):
     need = "[server]" if name.startswith("iran") else "[client]"
     if need not in toml:
         raise ApiError("کانفیگ Backhaul نامعتبر")
+    if bool(gre) != (_parse_bh(name, toml, (gre or b"").decode("utf-8"))["mode"] == "gre"):
+        raise ApiError("حالت Backhaul با فایل لینک مطابقت ندارد: " + name)
     link = "gre" if gre else "direct"
     g = {}
     mm = re.search(r"^# panel-link: *(\w+)", toml, re.M)
@@ -4693,7 +5696,7 @@ def restore_bh(name, toml, gre, item):
     toml = re.sub(r'^tls_cert = "[^"]*"', 'tls_cert = "%s"' % crt, toml, flags=re.M)
     toml = re.sub(r'^tls_key = "[^"]*"', 'tls_key = "%s"' % key, toml, flags=re.M)
     if os.path.exists(p_service(name, "backhaul")):
-        run(["systemctl", "stop", svc(name, "backhaul")], timeout=40)
+        checked(["systemctl", "stop", svc(name, "backhaul")], timeout=40)
     gre_down_all(name)
     os.makedirs(BH_DIR, exist_ok=True)
     write_file(p_toml(name, "backhaul"), toml, 0o600)
@@ -4706,7 +5709,7 @@ def restore_bh(name, toml, gre, item):
     else:
         try:
             os.remove(p_gre(name, "backhaul"))
-        except OSError:
+        except FileNotFoundError:
             pass
         watcher_remove(name)
     write_file(p_service(name, "backhaul"), gen_bh_service(name, link == "gre"))
@@ -4722,12 +5725,17 @@ def restore_gen(name, item, meta):
     p.update({"engine": eng, "role": m.group(1), "port": int(m.group(2))})
     existing = None
     if engine_of(name) == eng:
-        existing = load_gen(name, eng)
+        try:
+            existing = load_gen(name, eng)
+        except (ApiError, ValueError, TypeError, AttributeError):
+            existing = None
     elif name in list_names():
         raise ApiError("تانل دیگری با همین نام روی این سرور هست")
     t = build_gen(p, existing=existing)
+    if eng != "gost":
+        t["transport"] = p.get("transport") or "tls"
     if os.path.exists(p_service(name, eng)):
-        run(["systemctl", "stop", svc(name, eng)], timeout=40)
+        checked(["systemctl", "stop", svc(name, eng)], timeout=40)
     gre_down_all(name)
     write_gen(t)
     if t["mode"] == "gre":
@@ -4741,30 +5749,75 @@ def restore_gen(name, item, meta):
     return name
 
 
+def _file_revision(meta):
+    identity = (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+    return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+
 def a_backup_list(p):
-    items = []
+    items, errors = [], []
     try:
-        for f in sorted(os.listdir(BACKUP_DIR), key=lambda f: os.path.getmtime(os.path.join(BACKUP_DIR, f)), reverse=True):
-            if BK_NAME_RE.match(f) and not f.startswith("."):
-                path = os.path.join(BACKUP_DIR, f)
-                items.append({"name": f, "size": os.path.getsize(path), "mtime": int(os.path.getmtime(path))})
-    except OSError:
-        pass
-    return {"items": items, "dir": BACKUP_DIR}
+        names = os.listdir(BACKUP_DIR)
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        raise ApiError("پوشهٔ بکاپ قابل خواندن نیست") from exc
+    for name in names:
+        if not BK_NAME_RE.match(name) or name.startswith("."):
+            continue
+        try:
+            meta = os.stat(os.path.join(BACKUP_DIR, name))
+            if not stat.S_ISREG(meta.st_mode):
+                continue
+            items.append({"name": name, "size": meta.st_size, "mtime": int(meta.st_mtime), "revision": _file_revision(meta)})
+        except OSError:
+            errors.append("خواندن بکاپ ناموفق بود: " + name)
+    items.sort(key=lambda item: (item["mtime"], item["name"]), reverse=True)
+    return {"items": items, "dir": BACKUP_DIR, "errors": errors}
 
 
 def a_backup_create(p):
     with LOCK:
-        if not list_names():
+        if not list_names(strict=True):
             raise ApiError("هنوز تانلی روی این سرور نیست که بکاپ گرفته شود")
         fn, man = save_backup("backup")
     return {"name": fn, "tunnels": len(man["tunnels"])}
 
 
+def _target_revisions(items):
+    names = set(list_names(strict=True))
+    existing = {it["name"]: svc(it["name"]) for it in items if it["name"] in names}
+    states = unit_states(list(existing.values())) if existing else {}
+    lines = cron_lines() if existing else []
+    result = {}
+    for item in items:
+        name = item["name"]
+        if name not in existing:
+            result[name] = "absent"
+            continue
+        unit = existing[name]
+        state = states.get(unit, {})
+        tags = ("#" + unit, "# gre-rathole-" + name, "# rp-ipt-" + name)
+        jobs = [line for line in lines if line.rstrip().endswith(tags)]
+        fields = [_revision(name, engine_of(name)), state.get("ActiveState"), state.get("UnitFileState"), jobs]
+        result[name] = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+    return result
+
+
 def _bk_info(data):
+    with LOCK:
+        return _preview_backup(data)
+
+
+def _preview_backup(data):
     man, files = read_backup(data)
-    return {"manifest": {k: man.get(k) for k in ("version", "created", "hostname")},
-            "tunnels": plan_restore(man, files),
+    damaged = man.get("damaged")
+    plan = plan_restore(man, files)
+    targets = _target_revisions([r for r in plan if r["status"] in ("ok", "replace")])
+    return {"preview": {"archive": hashlib.sha256(data).hexdigest(), "targets": targets},
+            "manifest": {k: man.get(k) for k in ("version", "created", "hostname")},
+            "damaged": [n for n in damaged if isinstance(n, str) and NAME_RE.match(n)] if isinstance(damaged, list) else [],
+            "tunnels": plan,
             "has_core": bool(man.get("_has_core"))}
 
 
@@ -4774,13 +5827,20 @@ def a_backup_info(p):
 
 
 def a_backup_restore_saved(p):
-    with open(bk_path(p.get("name")), "rb") as f:
-        data = f.read()
-    return restore_backup(data, p)
+    if not p.get("preview"):
+        raise ApiError("پیش‌نمایش تازه لازم است")
+    with LOCK:
+        with open(bk_path(p.get("name")), "rb") as f:
+            data = f.read()
+        return restore_backup(data, p)
 
 
 def a_backup_delete(p):
-    os.remove(bk_path(p.get("name")))
+    with LOCK:
+        path = bk_path(p.get("name"))
+        if p.get("revision") != _file_revision(os.stat(path)):
+            raise ApiError("بکاپ تغییر کرده است. فهرست را تازه کنید")
+        os.remove(path)
     return {}
 
 
@@ -4813,10 +5873,16 @@ SITE_TEMPLATES = ("blog", "studio", "soon")
 
 def sites_load():
     try:
-        d = json.loads(read_file(SITES_FILE, "{}") or "{}")
-        return d if isinstance(d, dict) else {}
-    except ValueError:
+        with open(SITES_FILE, encoding="utf-8") as f:
+            sites = json.load(f)
+        if not isinstance(sites, dict) or any(not isinstance(v, dict) for v in sites.values()):
+            raise ValueError("invalid site record")
+        return sites
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        # Keep the original in place, byte for byte. Never overwrite it with an empty registry.
+        raise ApiError("فهرست سایت‌ها خوانده نشد؛ قبل از تغییر آن را بازیابی کنید: " + SITES_FILE) from exc
 
 
 def sites_save(d):
@@ -4834,7 +5900,7 @@ def cert_info(domain):
     if info["exists"]:
         rc, out = run(["openssl", "x509", "-noout", "-enddate", "-issuer", "-in", full])
         m = re.search(r"notAfter=(.+)", out)
-        if m:
+        if not rc and m:
             try:
                 import calendar
                 ts = time.strptime(" ".join(m.group(1).split()).replace(" GMT", ""), "%b %d %H:%M:%S %Y")
@@ -4868,10 +5934,7 @@ def _port_owner(port):
 def _site_ports():
     """{port: (domain, kind)} of TCP ports used by decoy sites (nginx)."""
     res = {}
-    try:
-        sites = sites_load()
-    except Exception:
-        return res
+    sites = sites_load()
     pc = CONF.get("panel_cert") or {}
     if pc.get("domain") and pc.get("method") == "http":
         res.setdefault(80, (pc["domain"], "HTTP / panel certificate"))
@@ -4892,11 +5955,14 @@ def _check_site_port(port, domain, what):
     """A site port must not be used by a tunnel, the panel, or a non-nginx program."""
     if port == int(CONF.get("port", 0) or 0):
         raise ApiError("پورت %d پورت خود پنل است" % port)
+    if (port, "tcp") in _move_ports():
+        raise ApiError("پورت برای بازیابی تغییر پورت رزرو شده است")
     for n in list_names():
-        try:
-            t = load_tunnel(n)
-        except ApiError:
+        t = _reservation_config(n)
+        if not t:
             continue
+        if t.get("damaged") and not t["services"]:
+            raise ApiError("رزرو پورت نامشخص است: " + n)
         for tp, proto, kind in _listener_ports(t):
             if proto == "tcp" and tp == port:
                 raise ApiError("پورت %d توسط تانل %s رزرو شده است" % (port, n))
@@ -5077,7 +6143,43 @@ def nginx_apply(domain, s, with_tls):
         raise ApiError("nginx اجرا نشد: %s" % out.strip()[-300:])
 
 
+def _site_revision(domain, site):
+    root = os.path.join(WWW_DIR, domain)
+    parts = [site]
+    # Include nested files, without descending into symlinked directories.
+    tree = hashlib.sha256()
+    stack = [root]
+    while stack:
+        path = stack.pop()
+        try:
+            meta = os.lstat(path)
+        except FileNotFoundError:
+            if path == root:
+                break
+            raise ApiError("فایل‌های سایت تغییر کردند. فهرست را تازه کنید")
+        tree.update(os.fsencode(path) + b"\0" + _file_revision(meta).encode())
+        if stat.S_ISDIR(meta.st_mode):
+            stack.extend(os.path.join(path, child) for child in sorted(os.listdir(path)))
+    parts.append(tree.hexdigest())
+    for path in (os.path.join(NGINX_DIR, "netifay-%s.conf" % domain), *cert_paths(domain)):
+        try:
+            parts.append(_file_revision(os.stat(path)))
+        except FileNotFoundError:
+            parts.append(None)
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
 def a_ssl_status(p):
+    with LOCK:
+        items = _site_items()
+    for item in items:
+        item["cert"] = cert_info(item["domain"])
+    nginx_state = run(["systemctl", "is-active", "nginx"])[1].strip() if shutil.which("nginx") else ""
+    return {"deps": ssl_deps(), "ip": public_ipv4(), "items": items, "nginx": nginx_state,
+            "cf_saved": os.path.isfile(CF_INI), "templates": list(SITE_TEMPLATES)}
+
+
+def _site_items():
     sites = sites_load()
     names = sorted(set(sites) | set(d for d in (os.listdir(os.path.join(LE_DIR, "live"))
                                                 if os.path.isdir(os.path.join(LE_DIR, "live")) else [])
@@ -5085,13 +6187,11 @@ def a_ssl_status(p):
     items = []
     for d in names:
         s_ = sites.get(d, {})
-        items.append({"domain": d, "cert": cert_info(d), "site": bool(s_), "template": s_.get("template", ""),
+        items.append({"domain": d, "revision": _site_revision(d, s_), "site": bool(s_), "template": s_.get("template", ""),
                       "method": s_.get("method", ""), "https_port": s_.get("https_port", 0),
                       "https_local": bool(s_.get("https_local")), "fallback_port": s_.get("fallback_port", 0),
                       "ip": s_.get("ip", ""), "created": s_.get("created", 0)})
-    nginx_state = run(["systemctl", "is-active", "nginx"])[1].strip() if shutil.which("nginx") else ""
-    return {"deps": ssl_deps(), "ip": public_ipv4(), "items": items, "nginx": nginx_state,
-            "cf_saved": os.path.isfile(CF_INI), "templates": list(SITE_TEMPLATES)}
+    return items
 
 
 def a_ssl_deps_install(p):
@@ -5113,13 +6213,41 @@ def a_ssl_deps_install(p):
     return {"deps": ssl_deps()}
 
 
-def _site_cleanup(domain):
+@contextmanager
+def _site_change(domain, template, *, reload_nginx=True):
+    root = os.path.join(WWW_DIR, domain)
+    conf = os.path.join(NGINX_DIR, "netifay-%s.conf" % domain)
+    paths = [conf, SITES_FILE]
+    if template is not None:
+        paths.extend(os.path.join(root, fn) for fn in site_html(domain, template))
+    before = _capture_files(paths)
+    dirs = [os.path.join(root, ".well-known", "acme-challenge"), os.path.join(root, ".well-known"), root]
+    created = [d for d in dirs if not os.path.exists(d)]
     try:
-        os.remove(os.path.join(NGINX_DIR, "netifay-%s.conf" % domain))
-    except OSError:
-        pass
-    shutil.rmtree(os.path.join(WWW_DIR, domain), ignore_errors=True)
-    run(["systemctl", "reload", "nginx"], timeout=30)
+        yield
+    except Exception as exc:
+        errors = []
+        for path in paths:
+            try:
+                old = {path: before[path]} if path in before else {}
+                if _capture_files([path]) != old:
+                    _put_files([path], old)
+            except OSError as error:
+                errors.append(str(error))
+        for d in created:
+            try:
+                os.rmdir(d)  # Only remove empty directories created for this attempt.
+            except OSError:
+                pass
+        if reload_nginx and shutil.which("nginx"):
+            try:
+                checked(["nginx", "-t"])
+                checked(["systemctl", "reload", "nginx"], 30)
+            except ApiError as error:
+                errors.append(str(error))
+        if errors:
+            raise ApiError("%s — بازگردانی سایت ناقص: %s" % (exc, " | ".join(errors))) from exc
+        raise
 
 
 def a_ssl_issue(p):
@@ -5153,6 +6281,7 @@ def a_ssl_issue(p):
             raise ApiError("توکن API کلادفلر را وارد کنید")
     log = []
     with LOCK:
+        sites = sites_load()
         http80_owner = [o for o in _port_owner(80) if o not in ("nginx", "?")]
         for n_ in list_names():
             try:
@@ -5185,30 +6314,28 @@ def a_ssl_issue(p):
         s_ = {"method": method, "ip": ip, "email": email, "template": template, "https_port": https_port,
               "https_local": https_local, "fallback_port": fallback_port, "http80": not http80_owner,
               "created": int(time.time())}
-        write_site(domain, template)
-        log.append("سایت (%s) ساخته شد" % template)
-        have_cert = cert_info(domain)["exists"]
-        nginx_apply(domain, s_, have_cert)
-        cmd = ["certbot", "certonly", "--non-interactive", "--agree-tos", "--keep-until-expiring",
-               "--cert-name", domain, "-d", domain,
-               "--deploy-hook", "systemctl reload nginx"]
-        cmd += ["-m", email] if email else ["--register-unsafely-without-email"]
-        if method == "http":
-            cmd += ["--webroot", "-w", os.path.join(WWW_DIR, domain)]
-        else:
-            cmd += ["--dns-cloudflare", "--dns-cloudflare-credentials", CF_INI,
-                    "--dns-cloudflare-propagation-seconds", "30"]
-        rc, out = run(cmd, timeout=300)
-        if rc != 0 or not cert_info(domain)["exists"]:
-            if domain not in sites_load() and not have_cert:   # new domain: leave nothing behind
-                _site_cleanup(domain)
-            raise ApiError("گرفتن گواهی ناموفق بود: %s" % (out.strip()[-500:] or "?"))
-        log.append("گواهی Let's Encrypt برای %s گرفته شد" % domain)
-        nginx_apply(domain, s_, True)
-        log.append("سایت روی %s:%d با HTTPS بالا آمد" % ("127.0.0.1" if https_local else domain, https_port))
-        sites = sites_load()
-        sites[domain] = s_
-        sites_save(sites)
+        with _site_change(domain, template):
+            write_site(domain, template)
+            log.append("سایت (%s) ساخته شد" % template)
+            have_cert = cert_info(domain)["exists"]
+            nginx_apply(domain, s_, have_cert)
+            cmd = ["certbot", "certonly", "--non-interactive", "--agree-tos", "--keep-until-expiring",
+                   "--cert-name", domain, "-d", domain,
+                   "--deploy-hook", "systemctl reload nginx"]
+            cmd += ["-m", email] if email else ["--register-unsafely-without-email"]
+            if method == "http":
+                cmd += ["--webroot", "-w", os.path.join(WWW_DIR, domain)]
+            else:
+                cmd += ["--dns-cloudflare", "--dns-cloudflare-credentials", CF_INI,
+                        "--dns-cloudflare-propagation-seconds", "30"]
+            rc, out = run(cmd, timeout=300)
+            if rc != 0 or not cert_info(domain)["exists"]:
+                raise ApiError("گرفتن گواهی ناموفق بود: %s" % (out.strip()[-500:] or "?"))
+            log.append("گواهی Let's Encrypt برای %s گرفته شد" % domain)
+            nginx_apply(domain, s_, True)
+            log.append("سایت روی %s:%d با HTTPS بالا آمد" % ("127.0.0.1" if https_local else domain, https_port))
+            sites[domain] = s_
+            sites_save(sites)
     full, key = cert_paths(domain)
     return {"log": log, "fullchain": full, "privkey": key}
 
@@ -5226,10 +6353,20 @@ def a_ssl_renew(p):
     if p.get("force"):
         cmd.append("--force-renewal")
     with LOCK:
+        before = cert_info(d)
         rc, out = run(cmd, timeout=300)
-    if rc != 0:
-        raise ApiError("تمدید ناموفق بود: %s" % out.strip()[-400:])
-    return {"text": out.strip()[-1500:], "cert": cert_info(d)}
+        if rc != 0:
+            raise ApiError("تمدید ناموفق بود: %s" % out.strip()[-400:])
+        after = cert_info(d)
+        expiry = after.get("expires") or 0
+        if not after.get("exists") or expiry <= time.time():
+            raise ApiError("اعتبار گواهی پس از اجرای تمدید تأیید نشد")
+        previous = before.get("expires") or 0
+        renewed = bool(previous and expiry > previous)
+        if expiry < previous or (p.get("force") and not renewed):
+            raise ApiError("افزایش تاریخ اعتبار گواهی تأیید نشد")
+        msg = "تمدید گواهی تأیید شد" if renewed else "گواهی معتبر است. تمدید جدید تأیید نشد"
+        return {"text": msg + "\n" + out.strip()[-1500:], "renewed": renewed, "cert": after}
 
 
 def a_ssl_template(p):
@@ -5241,9 +6378,12 @@ def a_ssl_template(p):
         sites = sites_load()
         if d not in sites:
             raise ApiError("برای این دامنه سایتی ساخته نشده است")
-        write_site(d, t)
-        sites[d]["template"] = t
-        sites_save(sites)
+        if p.get("revision") != _site_revision(d, sites[d]):
+            raise ApiError("سایت تغییر کرده است. فهرست را تازه کنید")
+        with _site_change(d, t, reload_nginx=False):
+            write_site(d, t)
+            sites[d]["template"] = t
+            sites_save(sites)
     return {}
 
 
@@ -5251,20 +6391,39 @@ def a_ssl_delete(p):
     d = _site_domain(p)
     with LOCK:
         sites = sites_load()
+        if p.get("revision") != _site_revision(d, sites.get(d, {})):
+            raise ApiError("سایت یا گواهی تغییر کرده است. فهرست را تازه کنید")
         conf = os.path.join(NGINX_DIR, "netifay-%s.conf" % d)
-        try:
-            os.remove(conf)
-        except OSError:
-            pass
-        if shutil.which("nginx") and run(["nginx", "-t"])[0] == 0:
-            run(["systemctl", "reload", "nginx"])
         root = os.path.join(WWW_DIR, d)
-        if os.path.isdir(root) and os.path.realpath(root).startswith(os.path.realpath(WWW_DIR) + os.sep):
-            shutil.rmtree(root, ignore_errors=True)
-        if p.get("cert") and shutil.which("certbot"):
-            rc, out = run(["certbot", "delete", "--cert-name", d, "--non-interactive"], timeout=60)
-        sites.pop(d, None)
-        sites_save(sites)
+        staged = None
+        with _site_change(d, None):
+            if os.path.isfile(conf):
+                os.remove(conf)
+            if shutil.which("nginx"):
+                checked(["nginx", "-t"])
+                checked(["systemctl", "reload", "nginx"])
+            # Keep even non-template files until registry changes have committed.
+            sites.pop(d, None)
+            sites_save(sites)
+            if os.path.isdir(root) and not os.path.islink(root):
+                staged = tempfile.mkdtemp(prefix=".removed-", dir=WWW_DIR)
+                try:
+                    os.replace(root, staged)
+                except OSError:
+                    os.rmdir(staged)
+                    raise
+            try:
+                if p.get("cert"):
+                    checked(["certbot", "delete", "--cert-name", d, "--non-interactive"], 60)
+            except Exception:
+                if staged:
+                    os.replace(staged, root)
+                raise
+        if staged:
+            try:
+                shutil.rmtree(staged)
+            except OSError as exc:
+                raise ApiError("سایت حذف شد اما پاک‌سازی پوشه کامل نشد: " + staged) from exc
     return {}
 
 
@@ -5311,32 +6470,110 @@ SYSCTL_SETTINGS = [
 
 
 def a_optimize_get(p):
-    applied = os.path.isfile(SYSCTL_FILE)
+    configured = (read_file(SYSCTL_FILE).startswith(OPT_HEADER) or os.path.isfile(SYSCTL_FILE + ".previous")
+                  or read_file(LIMITS_FILE) == LIMITS_TEXT)
+    applied = (read_file(SYSCTL_FILE) == OPT_TEXT and read_file(LIMITS_FILE) == LIMITS_TEXT) and all(sys_read("/proc/sys/" + k.replace(".", "/")).split() == v.split()
+                                 for k, v in SYSCTL_SETTINGS)
     cc = sys_read("/proc/sys/net/ipv4/tcp_congestion_control")
     avail = sys_read("/proc/sys/net/ipv4/tcp_available_congestion_control")
-    return {"applied": applied, "congestion": cc, "bbr_available": "bbr" in avail or applied,
+    return {"applied": applied, "configured": configured, "congestion": cc, "bbr_available": "bbr" in avail.split(),
             "qdisc": sys_read("/proc/sys/net/core/default_qdisc"), "file": SYSCTL_FILE}
 
 
+LIMITS_FILE = "/etc/security/limits.d/99-netifay.conf"
+LIMITS_TEXT = "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n"
+OPT_HEADER = "# NETIFAY network optimisation\n"
+
+
+OPT_TEXT = OPT_HEADER + "".join("%s = %s\n" % kv for kv in SYSCTL_SETTINGS)
+
+
+def _original_settings(paths, before, marker):
+    if marker not in before:
+        # Legacy releases left generated files without a snapshot.
+        return {k: before[k] for k in paths if k in before and not (
+            before[k][0] == OPT_TEXT.encode() if k == SYSCTL_FILE
+            else before[k][0] == LIMITS_TEXT.encode())}
+    try:
+        items = json.loads(before[marker][0])
+        if not isinstance(items, list) or len(items) != len(paths):
+            raise ValueError()
+        result = {}
+        for path, pair in zip(paths, items):
+            if pair is not None:
+                data, mode = pair
+                if not isinstance(mode, int) or not 0 <= mode <= 0o7777:
+                    raise ValueError()
+                result[path] = (_b64.b64decode(data, validate=True), mode)
+        return result
+    except (ValueError, TypeError) as exc:
+        raise ApiError("نسخهٔ قبلی تنظیمات قابل خواندن نیست") from exc
+
+
 def a_optimize(p):
-    if p.get("off"):
+    with LOCK:
+        paths = [SYSCTL_FILE, LIMITS_FILE]
+        marker = SYSCTL_FILE + ".previous"
         try:
-            os.remove(SYSCTL_FILE)
-        except OSError:
-            pass
-        run(["sysctl", "--system"], timeout=30)
-        return {"log": ["فایل بهینه‌سازی حذف شد. مقادیر پیش‌فرض بعد از ری‌استارت سرور کامل برمی‌گردند."]}
-    run(["modprobe", "tcp_bbr"])
-    run(["modprobe", "nf_conntrack"])
-    text = "# NETIFAY network optimisation\n" + "".join("%s = %s\n" % kv for kv in SYSCTL_SETTINGS)
-    write_file(SYSCTL_FILE, text)
-    rc, out = run(["sysctl", "-p", SYSCTL_FILE], timeout=30)
-    bad = [l for l in out.splitlines() if "cannot" in l.lower() or "invalid" in l.lower() or "unknown" in l.lower()]
-    log = ["%d تنظیم اعمال شد" % (len(SYSCTL_SETTINGS) - len(bad))] + ["رد شد: " + l for l in bad]
-    lim = "/etc/security/limits.d/99-netifay.conf"
-    write_file(lim, "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n")
-    log.append("الگوریتم فعلی: " + sys_read("/proc/sys/net/ipv4/tcp_congestion_control"))
-    return {"log": log}
+            before = _capture_files(paths + [marker])
+        except OSError as exc:
+            raise ApiError("خواندن تنظیمات قبلی ناموفق بود") from exc
+        original = _original_settings(paths, before, marker)
+        for key, expected in zip(paths, (OPT_TEXT, LIMITS_TEXT)):
+            if key not in before or before[key][0] == expected.encode():
+                continue
+            if marker in before or (key == SYSCTL_FILE and before[key][0].startswith(OPT_HEADER.encode())):
+                raise ApiError("فایل دستی تغییر کرده است. ابتدا تغییرات را جداگانه نگه دارید: " + key)
+        if p.get("off") and before == original:
+            return {"log": ["بهینه‌سازی فعال نیست"]}
+        reloading = False
+        runtime = {k: sys_read("/proc/sys/" + k.replace(".", "/")).split() for k, _ in SYSCTL_SETTINGS}
+        try:
+            if p.get("off"):
+                _put_files(paths, original)
+                reloading = True
+                checked(["sysctl", "--system"], 30)
+                if marker in before:
+                    os.remove(marker)
+                return {"log": ["فایل‌های قبلی بازیابی شدند. بازگشت کامل مقادیر پیش‌فرض ممکن است نیاز به راه‌اندازی مجدد داشته باشد."]}
+            if marker not in before:
+                saved = [[_b64.b64encode(original[k][0]).decode(), original[k][1]]
+                         if k in original else None for k in paths]
+                write_file(marker, json.dumps(saved), 0o600)
+            run(["modprobe", "tcp_bbr"])
+            run(["modprobe", "nf_conntrack"])
+            write_file(SYSCTL_FILE, OPT_TEXT)
+            write_file(LIMITS_FILE, LIMITS_TEXT)
+            reloading = True
+            out = checked(["sysctl", "-p", SYSCTL_FILE], 30)
+            bad = [l for l in out.splitlines() if any(x in l.lower() for x in ("cannot", "invalid", "unknown"))]
+            if bad or not a_optimize_get({})["applied"]:
+                raise ApiError("اعمال کامل تنظیمات تأیید نشد " + " ".join(bad)[:300])
+            return {"log": ["%d تنظیم اعمال شد" % len(SYSCTL_SETTINGS),
+                            "الگوریتم فعلی: " + sys_read("/proc/sys/net/ipv4/tcp_congestion_control")]}
+        except Exception as exc:
+            failed = []
+            for path in paths:
+                try:
+                    if _capture_files([path]).get(path) != before.get(path):
+                        _put_files([path], {path: before[path]} if path in before else {})
+                except OSError:
+                    failed.append(path)
+            if not failed and marker not in before:
+                try:
+                    os.remove(marker)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed.append(marker)
+            if reloading:
+                rc, _ = run(["sysctl", "--system"], timeout=30)
+                if rc or any(sys_read("/proc/sys/" + k.replace(".", "/")).split() != old
+                             for k, old in runtime.items()):
+                    failed.append("sysctl")
+            if failed:
+                raise ApiError("بازگشت کامل تأیید نشد " + ", ".join(failed)) from exc
+            raise ApiError("تغییر تنظیمات ناموفق بود " + str(exc)) from exc
 
 
 # ---------------------------------------------------------------- firewall / iptables hardening
@@ -5549,6 +6786,39 @@ def make_panel_cert():
     return crt, key
 
 
+@contextmanager
+def _panel_change():
+    previous = CONF.copy()
+    nginx = os.path.join(NGINX_DIR, PANEL_NGINX)
+    paths = [nginx, PANEL_CONF, CF_INI] + [os.path.join(TLS_DIR, f) for f in ("panel.crt", "panel.key")]
+    before = _capture_files(paths)
+    try:
+        yield
+    except Exception as exc:
+        CONF.clear()
+        CONF.update(previous)
+        errors = []
+        reload_nginx = False
+        for path in paths:
+            try:
+                old = {path: before[path]} if path in before else {}
+                if _capture_files([path]) != old:
+                    _put_files([path], old)
+                    reload_nginx |= path == nginx
+            except OSError as error:
+                errors.append(str(error))
+        if reload_nginx and shutil.which("nginx"):
+            try:
+                checked(["nginx", "-t"], 30)
+                checked(["systemctl", "reload", "nginx"], 30)
+            except ApiError as error:
+                errors.append(str(error))
+        if errors:
+            raise ApiError("%s — بازگردانی تنظیمات پنل ناقص بود: %s" % (exc, " | ".join(errors))) from exc
+        raise
+
+
+@_panel_change()
 def set_https(on):
     if on:
         crt, key = make_panel_cert()
@@ -5605,12 +6875,10 @@ def _panel_nginx_conf(domain, port):
 def _panel_nginx_remove():
     f = os.path.join(NGINX_DIR, PANEL_NGINX)
     if os.path.isfile(f):
-        try:
-            os.remove(f)
-        except OSError:
-            pass
+        os.remove(f)
         if shutil.which("nginx"):
-            run(["systemctl", "reload", "nginx"], timeout=30)
+            checked(["nginx", "-t"], 30)
+            checked(["systemctl", "reload", "nginx"], 30)
 
 
 def _check_panel_port(port):
@@ -5618,11 +6886,14 @@ def _check_panel_port(port):
         return
     if port in listening("tcp"):
         raise ApiError("پورت %d در حال استفاده است" % port)
+    if (port, "tcp") in _move_ports():
+        raise ApiError("پورت برای بازیابی تغییر پورت رزرو شده است")
     for n in list_names():
-        try:
-            t = load_tunnel(n)
-        except ApiError:
+        t = _reservation_config(n)
+        if not t:
             continue
+        if t.get("damaged") and not t["services"]:
+            raise ApiError("رزرو پورت نامشخص است: " + n)
         for tp, proto, kind in _listener_ports(t):
             if proto == "tcp" and tp == port:
                 raise ApiError("پورت %d توسط تانل %s رزرو شده است" % (port, n))
@@ -5637,6 +6908,7 @@ def a_panel_cert(p):
         return _panel_cert(p)
 
 
+@_panel_change()
 def _panel_cert(p):
     domain = str(p.get("domain") or "").strip().lower().rstrip(".")
     if not DOMAIN_RE.match(domain):
@@ -5697,12 +6969,10 @@ def _panel_cert(p):
         write_file(os.path.join(NGINX_DIR, PANEL_NGINX), _panel_nginx_conf(domain, port))
         rc, out = run(["nginx", "-t"], timeout=30)
         if rc != 0:
-            _panel_nginx_remove()
             raise ApiError("پیکربندی nginx معتبر نیست: %s" % out.strip()[-300:])
         run(["systemctl", "enable", "nginx"], timeout=30)
         rc, out = run(["systemctl", "reload-or-restart", "nginx"], timeout=30)
         if rc != 0:
-            _panel_nginx_remove()
             raise ApiError("nginx اجرا نشد: %s" % out.strip()[-300:])
     cmd = ["certbot", "certonly", "--non-interactive", "--agree-tos", "--keep-until-expiring",
            "--cert-name", domain, "-d", domain, "--deploy-hook", "systemctl restart %s" % PANEL_UNIT]
@@ -5714,8 +6984,6 @@ def _panel_cert(p):
     rc, out = run(cmd, timeout=300)
     full, key = cert_paths(domain)
     if rc != 0 or not cert_info(domain)["exists"]:
-        if method == "http" and (CONF.get("panel_cert") or {}).get("domain") != domain:
-            _panel_nginx_remove()
         raise ApiError("گرفتن گواهی ناموفق بود: %s" % (out.strip()[-500:] or "?"))
     try:   # never point the panel at a certificate it cannot load
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -5723,9 +6991,6 @@ def _panel_cert(p):
     except (ssl.SSLError, OSError) as e:
         raise ApiError("گواهی گرفته شد ولی پنل نمی‌تواند آن را بخواند: %s" % e)
     log.append("گواهی Let's Encrypt برای %s گرفته شد" % domain)
-    old = CONF.get("panel_cert") or {}
-    if old.get("domain") and old.get("domain") != domain and old.get("method") == "http" and method != "http":
-        _panel_nginx_remove()
     if method != "http":
         _panel_nginx_remove()
     CONF["cert"], CONF["key"] = full, key
@@ -5746,24 +7011,27 @@ def a_panel_cert_off(p):
         return _panel_cert_off(p)
 
 
+@_panel_change()
 def _panel_cert_off(p):
     pc = CONF.get("panel_cert") or {}
     d = pc.get("domain")
     if not d:
         raise ApiError("گواهی دامنه‌ای برای پنل تنظیم نشده است")
     _panel_nginx_remove()
-    if p.get("delete_cert") and shutil.which("certbot"):
-        run(["certbot", "delete", "--cert-name", d, "--non-interactive"], timeout=60)
     CONF.pop("panel_cert", None)
-    try:
-        crt, key = make_panel_cert()
-        CONF["cert"], CONF["key"] = crt, key
-    except ApiError:
-        CONF.pop("cert", None)
-        CONF.pop("key", None)
+    CONF["cert"], CONF["key"] = make_panel_cert()
     save_conf()
+    deleted, warning = None, ""
+    if p.get("delete_cert"):
+        try:
+            checked(["certbot", "delete", "--cert-name", d, "--non-interactive"], 60)
+            deleted = True
+        except (ApiError, OSError):
+            deleted = False
+            warning = "دامنه از پنل جدا شد، اما حذف گواهی تأیید نشد: " + d
     restart_panel_later()
-    return {"https": bool(CONF.get("cert")), "port": CONF.get("port", 8800), "base": CONF.get("base", "")}
+    return {"https": True, "port": CONF.get("port", 8800), "base": CONF.get("base", ""),
+            "certificate_deleted": deleted, "warning": warning}
 
 
 def restart_panel_later():
@@ -5836,32 +7104,67 @@ def _secret_write(path, text, mode=0o600):
     os.replace(tmp, path)
 
 
-def cl_names():
+def cl_names(*, strict=False):
+    names = set()
     try:
-        return sorted(n for n in os.listdir(CLIENT_DIR)
-                      if CL_NAME_RE.match(n) and os.path.isfile(cl_path(n, "client.json")))
-    except OSError:
-        return []
+        try:
+            entries = os.listdir(CLIENT_DIR)
+        except FileNotFoundError:
+            entries = []
+        for name in entries:
+            if not CL_NAME_RE.match(name) or not os.path.isdir(cl_path(name)):
+                continue
+            if os.path.isfile(cl_path(name, "client.json")) or (strict and os.listdir(cl_path(name))):
+                names.add(name)
+        if strict:
+            try:
+                units = os.listdir(SERVICE_DIR)
+            except FileNotFoundError:
+                units = []
+            for unit in units:
+                m = re.fullmatch(r"netifay-cl(?:gw)?-(.+)\.service", unit)
+                if m and CL_NAME_RE.match(m.group(1)):
+                    names.add(m.group(1))
+    except OSError as exc:
+        if strict:
+            raise ApiError("فهرست کلاینت‌ها خوانده نشد") from exc
+    return sorted(names)
 
 
-def cl_load(name):
+def cl_load(name, *, ports_only=False):
     try:
         with open(cl_path(name, "client.json"), encoding="utf-8") as f:
             m = json.load(f)
-        if isinstance(m, dict) and m.get("type") in CL_TYPES:
-            return m
-    except (OSError, ValueError):
-        pass
-    raise ApiError("کلاینت %s پیدا نشد" % name)
+        if not isinstance(m, dict):
+            raise ValueError
+        ports = m.get("ports")
+        if ports is not None and not isinstance(ports, list):
+            raise ValueError
+        m["ports"] = cl_parse_ports(ports) if ports else []
+        if m.get("socks_port"):
+            m["socks_port"] = v_port(m["socks_port"])
+        if ports_only:
+            if ports is None and (m.get("id") or os.path.isfile(os.path.join(SERVICE_DIR, cl_unit(name)))):
+                raise ValueError
+            return dict(m, name=name, ports=m["ports"] if ports is not None else None)
+        if m.get("type") not in CL_TYPES or m.get("name") != name or ports is None:
+            raise ValueError
+        if m["type"] != "v2ray" and not isinstance(m.get("dev"), str):
+            raise ValueError
+        m["id"] = v_int(m.get("id"), "ID", 1, 249)
+        return m
+    except (OSError, ValueError, TypeError, ApiError) as exc:
+        raise ApiError("تنظیمات کلاینت %s ناقص یا ناخوانا است" % name) from exc
 
 
-def cl_all():
+def cl_all(errors=None):
     out = []
-    for n in cl_names():
+    for n in cl_names(strict=errors is not None):
         try:
             out.append(cl_load(n))
-        except ApiError:
-            pass
+        except ApiError as exc:
+            if errors is not None:
+                errors.append(str(exc))
     return out
 
 
@@ -5872,10 +7175,15 @@ def _cl_proto_list(t):
 def _client_ports(exclude=None):
     """{(port, proto): client name} for all clients (except `exclude`)."""
     res = {}
-    for m in cl_all():
-        if m["name"] == exclude:
+    for name in cl_names(strict=True):
+        if name == exclude:
             continue
-        for s_ in m.get("ports", []):
+        try:
+            m = cl_load(name, ports_only=True)
+        except ApiError as exc:
+            raise ApiError("بررسی پورت‌های کلاینت %s ممکن نیست" % name) from exc
+        # A partial record with neither an ID nor a unit has no installed listener.
+        for s_ in m["ports"] or []:
             for pr in _cl_proto_list(s_.get("type", "tcp")):
                 res[(int(s_["port"]), pr)] = m["name"]
         if m.get("socks_port"):
@@ -6564,17 +7872,14 @@ def _cl_remove_extras(name, keep_gw=False, keep_svc=None):
     """Remove the SOCKS gateway unit and service drop-ins of a client (all, or those no longer used)."""
     changed = False
     if not keep_gw and os.path.isfile(os.path.join(SERVICE_DIR, cl_gw_unit(name))):
-        run(["systemctl", "disable", "--now", cl_gw_unit(name)], timeout=30)
-        try:
-            os.remove(os.path.join(SERVICE_DIR, cl_gw_unit(name)))
-        except OSError:
-            pass
+        checked(["systemctl", "disable", "--now", cl_gw_unit(name)], timeout=30)
+        os.remove(os.path.join(SERVICE_DIR, cl_gw_unit(name)))
         changed = True
     for p_ in glob.glob(os.path.join(SERVICE_DIR, "*.service.d", "netifay-cl-%s.conf" % name)):
         if keep_svc and p_ == cl_svc_dropin(keep_svc, name):
             continue
+        os.remove(p_)
         try:
-            os.remove(p_)
             os.rmdir(os.path.dirname(p_))
         except OSError:
             pass
@@ -6588,12 +7893,13 @@ def _cl_dev(typ, cid):
 
 def _cl_check_ports(name, ports, typ, old):
     panel_port = int(CONF.get("port", 0) or 0)
-    tun = {}
+    tun = _move_ports()
     for n in list_names():
-        try:
-            t = load_tunnel(n)
-        except ApiError:
+        t = _reservation_config(n)
+        if not t:
             continue
+        if t.get("damaged") and not t["services"]:
+            raise ApiError("رزرو پورت نامشخص است: " + n)
         for tp, pr, kind in _listener_ports(t):
             tun[(tp, pr)] = n
     sites = _site_ports()
@@ -6624,11 +7930,57 @@ def _cl_check_ports(name, ports, typ, old):
 
 
 def _cl_free_id(name):
-    used = {m.get("id") for m in cl_all() if m["name"] != name}
+    used = set()
+    for other in cl_names(strict=True):
+        if other == name:
+            continue
+        try:
+            with open(cl_path(other, "client.json"), encoding="utf-8") as handle:
+                used.add(v_int(json.load(handle)["id"], "ID", 1, 249))
+        except (ApiError, OSError, TypeError, KeyError, ValueError) as exc:
+            raise ApiError("شناسه کلاینت قابل بررسی نیست: " + other) from exc
     for i in range(1, 250):
         if i not in used:
             return i
     raise ApiError("تعداد کلاینت‌ها به حداکثر رسیده است")
+
+
+def _client_files(name):
+    paths = [os.path.join(SERVICE_DIR, unit) for unit in (cl_unit(name), cl_gw_unit(name))]
+    paths += glob.glob(os.path.join(SERVICE_DIR, "*.service.d", "netifay-cl-%s.conf" % name))
+    if os.path.isdir(cl_path(name)):
+        paths += [cl_path(name, f) for f in os.listdir(cl_path(name)) if os.path.isfile(cl_path(name, f))]
+    return paths
+
+
+@contextmanager
+def _client_change(name):
+    before = _capture_files(_client_files(name))
+    units = [u for u in (cl_unit(name), cl_gw_unit(name)) if os.path.join(SERVICE_DIR, u) in before]
+    info = unit_states(units)
+    states = {u: _stable_state(u, info) for u in units}
+    try:
+        yield states
+    except Exception as exc:
+        # Keep going after reload failures so a failed delete cannot orphan the files.
+        errors = []
+
+        def attempt(fn, *args):
+            try:
+                fn(*args)
+            except Exception as err:
+                errors.append(str(err))
+
+        for unit in (cl_gw_unit(name), cl_unit(name)):
+            if os.path.isfile(os.path.join(SERVICE_DIR, unit)):
+                attempt(_stop_for_rollback, unit)
+        attempt(_put_files, _client_files(name), before)
+        attempt(checked, ["systemctl", "daemon-reload"])
+        for unit, state in states.items():
+            attempt(_apply_state, unit, state)
+        if errors:
+            raise ApiError("%s — بازگردانی کلاینت ناقص: %s" % (exc, " | ".join(errors))) from exc
+        raise
 
 
 def a_cl_save(p):
@@ -6644,6 +7996,8 @@ def _cl_save(p):
     old = None
     if os.path.isfile(cl_path(name, "client.json")):
         old = cl_load(name)
+        if "revision" in p and p["revision"] != _client_revision(name):
+            raise ApiError("کلاینت تغییر کرده است. فرم را دوباره باز کنید")
         if not p.get("edit"):
             raise ApiError("کلاینتی با نام %s وجود دارد" % name)
         if old["type"] != typ:
@@ -6775,33 +8129,43 @@ def _cl_save(p):
             if "prohibited unless the server address is a private IP or domain" in msg:
                 raise ApiError("Xray جدید VLESS بدون TLS/REALITY را به IP عمومی اجازه نمی‌دهد؛ در لینک به‌جای IP از دامنه استفاده کنید یا TLS/REALITY روشن کنید")
             raise ApiError("Xray این کانفیگ را قبول نکرد: %s" % msg.split("Failed to start:")[-1].strip()[-400:])
-    for stale in ("xray.json", "client.ovpn", "up.sh", "auth.txt", "wg.conf", "net.sh", "gw.json"):
-        if stale not in files:
-            try:
-                os.remove(os.path.join(d, stale))
-            except OSError:
-                pass
-    for fn, body in files.items():
-        _secret_write(os.path.join(d, fn), body, 0o700 if fn.endswith(".sh") else 0o600)
-    _secret_write(os.path.join(d, "config.src"), conf)
-    _secret_write(os.path.join(d, "client.json"), json.dumps(m, indent=1))
-    write_file(os.path.join(SERVICE_DIR, cl_unit(name)), gen_cl_unit(m))
-    gw = "gw.json" in files
-    _cl_remove_extras(name, keep_gw=gw, keep_svc=route_svc or None)
-    if gw:
-        write_file(os.path.join(SERVICE_DIR, cl_gw_unit(name)), gen_cl_gw_unit(m))
-    if route_svc:
-        os.makedirs(os.path.dirname(cl_svc_dropin(route_svc, name)), exist_ok=True)
-        write_file(cl_svc_dropin(route_svc, name), gen_cl_svc_dropin(m))
-    run(["systemctl", "daemon-reload"])
-    run(["systemctl", "enable", cl_unit(name)])
-    if gw:
-        run(["systemctl", "enable", cl_gw_unit(name)])
-    rc, out = run(["systemctl", "restart", cl_unit(name)], timeout=40)
-    if rc != 0:
-        notes.append("سرویس اجرا نشد؛ لاگ را ببینید: %s" % out.strip()[-200:])
-    elif gw:
-        run(["systemctl", "restart", cl_gw_unit(name)], timeout=30)
+    with _client_change(name) as states:
+        # Stop using the old network script before replacing it.
+        if old:
+            checked(["systemctl", "stop", cl_unit(name)])
+        for stale in ("xray.json", "client.ovpn", "up.sh", "auth.txt", "wg.conf", "net.sh", "gw.json"):
+            if stale not in files:
+                try:
+                    os.remove(os.path.join(d, stale))
+                except FileNotFoundError:
+                    pass
+        for fn, body in files.items():
+            _secret_write(os.path.join(d, fn), body, 0o700 if fn.endswith(".sh") else 0o600)
+        _secret_write(os.path.join(d, "config.src"), conf)
+        _secret_write(os.path.join(d, "client.json"), json.dumps(m, indent=1))
+        write_file(os.path.join(SERVICE_DIR, cl_unit(name)), gen_cl_unit(m))
+        gw = "gw.json" in files
+        _cl_remove_extras(name, keep_gw=gw, keep_svc=route_svc or None)
+        if gw:
+            write_file(os.path.join(SERVICE_DIR, cl_gw_unit(name)), gen_cl_gw_unit(m))
+        if route_svc:
+            os.makedirs(os.path.dirname(cl_svc_dropin(route_svc, name)), exist_ok=True)
+            write_file(cl_svc_dropin(route_svc, name), gen_cl_svc_dropin(m))
+        checked(["systemctl", "daemon-reload"])
+        main = cl_unit(name)
+        prior = states.get(main, {"enabled": True, "active": True})
+        gateway = cl_gw_unit(name)
+        if gw:
+            gw_state = states.get(gateway, {"enabled": True, "active": prior["active"]})
+            checked(["systemctl", "enable" if gw_state["enabled"] else "disable", gateway])
+        checked(["systemctl", "enable" if prior["enabled"] else "disable", main])
+        if prior["active"]:
+            _start_service(main, "restart")
+        if gw:
+            if prior["active"] and gw_state["active"]:
+                _start_service(gateway, "restart")
+            else:
+                checked(["systemctl", "stop", gateway])
     if route_svc:
         notes.append("خروجی سرویس %s از این کلاینت رد می‌شود. اگر کلاینت قطع شود، اتصال‌های جدید این سرویس هم قطع می‌شوند (ترافیک از IP خود سرور نشت نمی‌کند)." % route_svc)
     return {"name": name, "notes": notes}
@@ -6828,21 +8192,42 @@ def _cl_status(m):
 
 
 def a_cl_list(p):
-    items = []
-    for m in cl_all():
+    items, errors = [], []
+    with LOCK:
+        clients = [(m, _client_revision(m["name"])) for m in cl_all(errors)]
+    for m, revision in clients:
         it = {k: m.get(k) for k in ("name", "type", "dest", "ports", "summary", "dev", "created",
                                     "kind", "socks_port", "route_svc")}
         it["kind"] = it["kind"] or "forward"
+        it["revision"] = revision
         it.update(_cl_status(m))
         items.append(it)
     xb = gen_bin("xray")
-    return {"items": items, "deps": {"xray": os.access(xb, os.X_OK), "openvpn": bool(shutil.which("openvpn")),
+    return {"items": items, "errors": errors, "deps": {"xray": os.access(xb, os.X_OK), "openvpn": bool(shutil.which("openvpn")),
                                       "wireguard": bool(shutil.which("wg"))}}
 
 
+def _client_revision(name):
+    h = hashlib.sha256()
+    for filename in ("client.json", "config.src"):
+        try:
+            with open(cl_path(name, filename), "rb") as f:
+                h.update(str(os.fstat(f.fileno()).st_ctime_ns).encode())
+                h.update(hashlib.sha256(f.read()).digest())
+        except FileNotFoundError:
+            h.update(b"missing")
+    return h.hexdigest()
+
+
 def a_cl_get(p):
-    m = cl_load(cl_check_name(p.get("name")))
+    with LOCK:
+        return _client_view(cl_check_name(p.get("name")))
+
+
+def _client_view(name):
+    m = cl_load(name)
     out = {k: m.get(k) for k in ("name", "type", "dest", "ports", "summary", "socks_port", "route_svc")}
+    out["revision"] = _client_revision(name)
     out["kind"] = m.get("kind") or "forward"
     out["has_auth"] = os.path.isfile(cl_path(m["name"], "auth.txt"))
     return out
@@ -6850,37 +8235,62 @@ def a_cl_get(p):
 
 def a_cl_action(p):
     name = cl_check_name(p.get("name"))
-    cl_load(name)
     op = p.get("op")
     if op not in ("start", "stop", "restart"):
         raise ApiError("عملیات نامعتبر")
     with LOCK:
-        if op == "stop":
-            run(["systemctl", "disable", cl_unit(name)])
-        else:
-            run(["systemctl", "enable", cl_unit(name)])
-        rc, out = run(["systemctl", op, cl_unit(name)], timeout=40)
-    if rc != 0:
-        raise ApiError("انجام نشد: %s" % out.strip()[-300:])
+        cl_load(name)
+        if "revision" in p and p["revision"] != _client_revision(name):
+            raise ApiError("تنظیمات کلاینت تغییر کرده است. صفحه را تازه کنید")
+        unit = cl_unit(name)
+        previous = _stable_state(unit, unit_states([unit]))
+        try:
+            checked(["systemctl", "disable" if op == "stop" else "enable", unit])
+            if op == "stop":
+                checked(["systemctl", "stop", unit])
+            else:
+                _start_service(unit, op)
+            current = _stable_state(unit, unit_states([unit]))
+            if current != {"enabled": op != "stop", "active": op != "stop"}:
+                raise ApiError("وضعیت کلاینت بعد از تغییر تأیید نشد")
+        except Exception as exc:
+            try:
+                status = unit_states([unit]).get(unit, {})
+                if status.get("UnitFileState") != ("enabled" if previous["enabled"] else "disabled"):
+                    checked(["systemctl", "enable" if previous["enabled"] else "disable", unit])
+                if status.get("ActiveState") != ("active" if previous["active"] else "inactive"):
+                    checked(["systemctl", "start" if previous["active"] else "stop", unit])
+                if _stable_state(unit, unit_states([unit])) != previous:
+                    raise ApiError("وضعیت قبلی تأیید نشد")
+            except Exception as rollback:
+                raise ApiError("%s — بازگردانی کلاینت ناقص: %s" % (exc, rollback)) from exc
+            raise
     return {}
 
 
 def a_cl_delete(p):
     name = cl_check_name(p.get("name"))
-    m = cl_load(name)
     with LOCK:
-        run(["systemctl", "disable", "--now", cl_unit(name)], timeout=40)
-        net = cl_path(name, "net.sh")
-        if os.path.isfile(net):
-            run(["/bin/bash", net, "down"], timeout=30)
-        _cl_remove_extras(name)
-        try:
-            os.remove(os.path.join(SERVICE_DIR, cl_unit(name)))
-        except OSError:
-            pass
-        run(["systemctl", "daemon-reload"])
-        shutil.rmtree(cl_path(name), ignore_errors=True)
+        m = cl_load(name)
+        if p.get("revision") != _client_revision(name):
+            raise ApiError("تنظیمات کلاینت تغییر کرده است. صفحه را تازه کنید")
+        with _client_change(name):
+            _delete_client_files(name)
     return {"type": m["type"]}
+
+
+def _delete_client_files(name):
+    checked(["systemctl", "disable", "--now", cl_unit(name)])
+    net = cl_path(name, "net.sh")
+    if os.path.isfile(net):
+        checked(["/bin/bash", net, "down"], 30)
+    _cl_remove_extras(name)
+    try:
+        os.remove(os.path.join(SERVICE_DIR, cl_unit(name)))
+    except FileNotFoundError:
+        pass
+    checked(["systemctl", "daemon-reload"])
+    shutil.rmtree(cl_path(name))
 
 
 def a_cl_logs(p):
@@ -7081,19 +8491,92 @@ def _check_panel_src(src):
     return m.group(1)
 
 
-def _install_self(src):
-    target = os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__)
-    d = os.path.dirname(target)
+def _update_ready(target):
+    if os.path.isfile(target + ".update.json"):
+        write_file(target + ".ready", json.dumps([os.getpid(), VERSION]), 0o600)
+
+
+def _finish_update(target):
+    """Run from the previous release in a separate transient systemd unit."""
+    marker = target + ".update.json"
+    state = json.loads(read_file(marker))
+    menu = os.path.join(os.path.dirname(target), "install.sh")
+    paths = [target] + ([menu] if state["menu"] else [])
+    files = _capture_files([k + ".bak" for k in paths if k != menu or state["had_menu"]])
+    original = {k[:-4]: v for k, v in files.items()}
+    if target not in original or (state["had_menu"] and menu not in original):
+        raise ApiError("نسخهٔ قبلی برای بازیابی در دسترس نیست")
+    time.sleep(1.5)
+    result = target + ".update-result"
     try:
-        shutil.copy2(target, target + ".bak")
+        checked(["systemctl", "restart", PANEL_UNIT], 60)
+        last_pid = None
+        for _ in range(40):
+            time.sleep(1)
+            rc, pid = run(["systemctl", "show", "-p", "MainPID", "--value", PANEL_UNIT], timeout=4)
+            pid = pid.strip()
+            ready = read_file(target + ".ready")
+            if (not rc and pid.isdigit() and int(pid) > 0 and
+                    ready == json.dumps([int(pid), state["version"]]) and
+                    not run(["systemctl", "is-active", "--quiet", PANEL_UNIT])[0]):
+                if pid == last_pid:
+                    break
+                last_pid = pid
+            else:
+                last_pid = None
+        else:
+            raise ApiError("آمادگی نسخهٔ جدید تأیید نشد")
+    except Exception:
+        try:
+            _put_files(paths, original)
+            _start_service(PANEL_UNIT, "restart")
+        except Exception:
+            write_file(result, "failed", 0o600)
+            raise
+        outcome = "rolled_back"
+    else:
+        outcome = "ok"
+    try:
+        write_file(result, outcome, 0o600)
     except OSError:
-        pass
-    tmp = os.path.join(d, ".netifay.new")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(src)
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, target)
-    restart_panel_later()
+        # Keep the actual outcome even if there is no space for a new file.
+        os.replace(marker, result + "." + outcome)
+        return outcome
+    for path in [marker, target + ".ready", result + ".ok", result + ".rolled_back"]:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    return outcome
+
+
+def _install_self(src, menu=None):
+    target = os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0].endswith(".py") else __file__)
+    menu_path = os.path.join(os.path.dirname(target), "install.sh")
+    marker = target + ".update.json"
+    if os.path.exists(marker):
+        raise ApiError("به‌روزرسانی قبلی هنوز پایان نیافته است")
+    paths = [target] + ([menu_path] if menu is not None else [])
+    before = _capture_files(paths)
+    if target not in before:
+        raise ApiError("فایل فعلی پنل پیدا نشد")
+    # Backups must be complete before either live file is changed.
+    for path, (data, mode) in before.items():
+        _write_bytes(path + ".bak", data, mode)
+    version = _check_panel_src(src)
+    try:
+        if menu is not None:
+            write_file(menu_path, menu, 0o755)
+        _put_files([target + ".ready"], {})
+        write_file(marker, json.dumps({"menu": menu is not None, "had_menu": menu_path in before,
+                                       "version": version}), 0o600)
+        write_file(target, src, 0o755)
+        checked(["systemd-run", "--quiet", "--collect", "--property=Type=exec",
+                 sys.executable, target + ".bak", "--finish-update"], 30)
+    except Exception:
+        _put_files(paths, before)
+        _put_files([marker], {})
+        raise
 
 
 _UPD_CACHE = {"t": 0.0, "data": None}
@@ -7121,14 +8604,14 @@ def a_update_status(p):
     now = time.time()
     d = _UPD_CACHE["data"]
     if d and now - _UPD_CACHE["t"] < (1800 if not d.get("error") else 3600) and d.get("current") == VERSION:
-        return d
+        return dict(d, last_update=_last_update())
     try:
         latest = _fetch_latest_version()
         d = {"current": VERSION, "latest": latest, "newer": _ver_tuple(latest) > _ver_tuple(VERSION), "error": ""}
     except ApiError as e:
         d = {"current": VERSION, "latest": "", "newer": False, "error": str(e)[:200]}
     _UPD_CACHE.update(t=now, data=d)
-    return d
+    return dict(d, last_update=_last_update())
 
 
 def a_update_check(p):
@@ -7149,17 +8632,11 @@ def _update_apply(p):
     latest = _check_panel_src(src)
     if _ver_tuple(latest) <= _ver_tuple(VERSION) and not p.get("force"):
         raise ApiError("نسخه %s آخرین نسخه است؛ به‌روزرسانی لازم نیست" % VERSION)
-    try:   # keep the SSH menu in step (best effort)
-        sh = _fetch_text("install.sh", 30)
-        target_dir = os.path.dirname(os.path.realpath(__file__))
-        if sh.startswith("#!/bin/bash") and "NETIFAY" in sh[:400]:
-            with open(os.path.join(target_dir, "install.sh"), "w", encoding="utf-8") as f:
-                f.write(sh)
-            os.chmod(os.path.join(target_dir, "install.sh"), 0o755)
-    except (ApiError, OSError):
-        pass
-    _install_self(src)
-    return {"from": VERSION, "to": latest}
+    sh = _fetch_text("install.sh", 30)
+    if not sh.startswith("#!/bin/bash") or "NETIFAY" not in sh[:400] or run(["bash", "-n"], input_text=sh)[0]:
+        raise ApiError("فایل نصب نامعتبر است؛ به‌روزرسانی لغو شد")
+    _install_self(src, sh)
+    return {"from": VERSION, "to": latest, "pending": True}
 
 
 def a_update_upload(raw):
@@ -7170,7 +8647,7 @@ def a_update_upload(raw):
     ver = _check_panel_src(src)
     with LOCK:
         _install_self(src)
-    return {"from": VERSION, "to": ver}
+    return {"from": VERSION, "to": ver, "pending": True}
 
 
 def prune_auth_state():
@@ -7187,9 +8664,15 @@ def prune_auth_state():
 def load_conf():
     global CONF
     try:
-        CONF = json.loads(read_file(PANEL_CONF, "{}") or "{}")
-    except ValueError:
-        CONF = {}
+        with open(PANEL_CONF, encoding="utf-8") as f:
+            config = json.load(f)
+        if not isinstance(config, dict):
+            raise ValueError("expected JSON object")
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as exc:
+        raise ApiError("خواندن تنظیمات ناموفق بود، فایل تغییر نکرد: %s" % PANEL_CONF) from exc
+    CONF = config
     return CONF
 
 
@@ -7231,8 +8714,19 @@ def base_path():
     return ("/" + b) if b else ""
 
 
+def _last_update():
+    target = os.path.realpath(__file__)
+    last = read_file(target + ".update-result")
+    if os.path.exists(target + ".update.json"):
+        return "failed" if last == "failed" else "pending"
+    for outcome in ("rolled_back", "ok"):
+        if os.path.isfile(target + ".update-result." + outcome):
+            return outcome
+    return last
+
+
 def a_settings_get(p):
-    return {"user": CONF.get("user"), "port": CONF.get("port", 8800), "base": CONF.get("base", ""),
+    return {"last_update": _last_update(), "user": CONF.get("user"), "port": CONF.get("port", 8800), "base": CONF.get("base", ""),
             "tls": bool(CONF.get("cert")), "listen": CONF.get("listen", "0.0.0.0"),
             "has_openssl": bool(shutil.which("openssl")), "repo": CONF.get("repo") or "",
             "panel_cert": panel_cert_info(), "cf_ports": list(CF_HTTPS_PORTS), "ip": public_ipv4(),
@@ -7243,7 +8737,13 @@ def a_settings_get(p):
 def _locked(fn):
     def w(p):
         with LOCK:
-            return fn(p)
+            previous = CONF.copy()
+            try:
+                return fn(p)
+            except Exception:
+                CONF.clear()
+                CONF.update(previous)
+                raise
     w.__name__ = fn.__name__
     return w
 
@@ -7281,12 +8781,24 @@ def a_panel_settings(p):
     pc = CONF.get("panel_cert") or {}
     if pc.get("mode") == "cdn" and port not in CF_HTTPS_PORTS:
         raise ApiError("پشت CDN کلادفلر، پورت پنل باید یکی از این‌ها باشد: %s" % ", ".join(map(str, CF_HTTPS_PORTS)))
-    CONF["port"] = port
-    CONF["base"] = base
-    if pc.get("domain") and pc.get("method") == "http" and os.path.isfile(os.path.join(NGINX_DIR, PANEL_NGINX)):
-        write_file(os.path.join(NGINX_DIR, PANEL_NGINX), _panel_nginx_conf(pc["domain"], port))
-        run(["systemctl", "reload", "nginx"], timeout=30)
-    save_conf()
+    path = os.path.join(NGINX_DIR, PANEL_NGINX)
+    update_nginx = pc.get("domain") and pc.get("method") == "http" and os.path.isfile(path)
+    before = _capture_files([path]) if update_nginx else {}
+    previous = CONF.copy()
+    try:
+        if update_nginx:
+            write_file(path, _panel_nginx_conf(pc["domain"], port))
+            checked(["nginx", "-t"])
+            checked(["systemctl", "reload", "nginx"], 30)
+        CONF.update(port=port, base=base)
+        save_conf()
+    except Exception:
+        CONF.clear()
+        CONF.update(previous)
+        if update_nginx:
+            _put_files([path], before)
+            checked(["systemctl", "reload", "nginx"], 30)
+        raise
     restart_panel_later()
     return {"port": port, "base": base, "https": bool(CONF.get("cert")), "domain": pc.get("domain") or ""}
 
@@ -7307,10 +8819,18 @@ def a_external_off(p):
     return {}
 
 
+def _require_revision(fn):
+    def checked_edit(p):
+        if not p.get("revision") and (fn != a_cl_save or p.get("edit")):
+            raise ApiError("صفحه را تازه کنید و دوباره تلاش کنید")
+        return fn(p)
+    return checked_edit
+
+
 ACTIONS = {
     "list": a_list, "get": a_get, "create": a_create, "update": a_update,
-    "action": a_action, "delete": a_delete, "logs": a_logs, "ping": a_ping,
-    "gre_info": a_gre_info, "port_test": a_port_test, "cron": a_cron, "raw_get": a_raw_get, "raw_save": a_raw_save,
+    "retry_move": a_retry_move, "action": _require_revision(a_action), "delete": _require_revision(a_delete), "logs": a_logs, "ping": a_ping,
+    "gre_info": a_gre_info, "port_test": a_port_test, "cron": _require_revision(a_cron), "raw_get": a_raw_get, "raw_save": a_raw_save,
     "restart_all": a_restart_all, "core_info": a_core_info, "core_download": a_core_download,
     "settings_get": a_settings_get, "set_credentials": a_set_credentials,
     "panel_settings": a_panel_settings, "external_off": a_external_off, "https": a_https, "panel_cert": a_panel_cert, "panel_cert_off": a_panel_cert_off,
@@ -7318,7 +8838,7 @@ ACTIONS = {
     "backup_restore_saved": a_backup_restore_saved, "backup_delete": a_backup_delete,
     "bh_core_info": a_bh_core_info, "bh_core_download": a_bh_core_download,
     "cores": a_cores, "gen_core_download": a_gen_core_download, "core_remove": a_core_remove, "update_check": a_update_check, "update_status": a_update_status, "update_apply": a_update_apply,
-    "cl_list": a_cl_list, "cl_get": a_cl_get, "cl_save": a_cl_save, "cl_action": a_cl_action, "cl_delete": a_cl_delete,
+    "cl_list": a_cl_list, "cl_get": a_cl_get, "cl_save": _require_revision(a_cl_save), "cl_action": _require_revision(a_cl_action), "cl_delete": a_cl_delete,
     "cl_logs": a_cl_logs, "cl_test": a_cl_test, "cl_deps_install": a_cl_deps_install,
     "ssl_status": a_ssl_status, "ssl_deps_install": a_ssl_deps_install, "ssl_issue": a_ssl_issue,
     "ssl_renew": a_ssl_renew, "ssl_template": a_ssl_template, "ssl_delete": a_ssl_delete,
@@ -9219,10 +10739,10 @@ function closeModal(){const o=$('#ov');if(o)o.remove()}
 /* ---------------- auth ---------------- */
 function showLogin(){$('#app').classList.add('hidden');$('#loginView').classList.remove('hidden');stopTimer();
   $('#loginHttp').classList.toggle('hidden',location.protocol==='https:'||/^(127\.0\.0\.1|localhost)$/.test(location.hostname))}
-function showApp(){$('#loginView').classList.add('hidden');$('#app').classList.remove('hidden');
+function showApp(initial=false){$('#loginView').classList.add('hidden');$('#app').classList.remove('hidden');
   const local=/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
   renderSecBar(local);
-  go(S.tab)}
+  go(S.tab,initial)}
 function renderSecBar(local){
   const bar=$('#secBar');let hide=false;try{hide=sessionStorage.getItem('nf-secbar')==='1'}catch(e){}
   const items=[];
@@ -9253,8 +10773,13 @@ addEventListener('resize',()=>{if(innerWidth>720)setMenu(false)});
  $$('#nav button').forEach(b=>{b.dataset.label=b.textContent;b.innerHTML=ic(NI[b.dataset.tab]||'info')+'<span>'+b.textContent+'</span>'})}
 
 /* ---------------- tabs ---------------- */
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-retry-move]');
+  if(b)busy(b,async()=>{await api('retry_move',{});location.reload()})
+});
 $('#nav').addEventListener('click',e=>{const t=e.target.closest('button');if(!t)return;if(t.dataset.tab==='form')S.form=null;go(t.dataset.tab)});
-function go(tab){
+function go(tab,initial=false){
+  if(S.formTimer){clearTimeout(S.formTimer);S.formTimer=null}
   S.tab=tab;
   const nt=tab==='form'?'tunnels':tab;
   $$('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===nt));
@@ -9262,8 +10787,8 @@ function go(tab){
   $$('main>section').forEach(s=>s.classList.toggle('hidden',s.id!=='tab-'+tab));
   {const nb=$('#nav [data-tab='+nt+']');if(nb)$('#curTab').innerHTML=nb.innerHTML}
   stopTimer();
-  if(tab==='overview'){loadOverview();S.timer=setInterval(()=>{if(!$('#ov')&&!document.hidden)loadOverview(true)},5000)}
-  if(tab==='tunnels'){loadTunnels();S.timer=setInterval(()=>{if(!$('#ov')&&!document.hidden)loadTunnels(true)},5000)}
+  if(tab==='overview'){if(initial)renderOverview();else loadOverview();S.timer=setInterval(()=>{if(!listPending&&!$('#ov')&&!document.hidden)loadOverview(true)},5000)}
+  if(tab==='tunnels'){if(initial)renderTunnels();else loadTunnels();S.timer=setInterval(()=>{if(!listPending&&!$('#ov')&&!document.hidden)loadTunnels(true)},5000)}
   if(tab==='form')renderForm();
   if(tab==='client')renderClient();
   if(tab==='core')renderCore();
@@ -9279,14 +10804,24 @@ function verHtml(){
     (u.newer?'<a href="#" class="updlink" data-upd="1">'+ic('download','sm')+' '+_L('نسخه ')+'<span class="ltr">'+esc(u.latest)+'</span>'+_L(' آماده است')+'</a>'
      :(u.current&&!u.error?'<span class="upok">'+ic('check','sm')+' '+_L('به‌روز است')+'</span>':''));
 }
-function stopTimer(){if(S.timer){clearInterval(S.timer);S.timer=null}}
+let listSequence=0,listPending=false;
+function stopTimer(){listSequence++;listPending=false;if(S.timer){clearInterval(S.timer);S.timer=null}}
 
 /* ---------------- tunnels list ---------------- */
-async function loadTunnels(silent){
-  try{const d=await api('list');S.tunnels=d.tunnels;S.sys=d.system;renderTunnels()}
-  catch(e){if(!silent)toast(e.message,'err')}
+async function loadList(render,silent){
+  const seq=++listSequence;
+  listPending=true;
+  try{
+    const d=await api('list');
+    if(seq!==listSequence)return;
+    S.tunnels=d.tunnels;S.sys=d.system;render();
+  }catch(e){if(!silent&&seq===listSequence)toast(e.message,'err')}
+  finally{if(seq===listSequence)listPending=false}
 }
-function coreWarn(s){return (s.core||s.bh_core||Object.values(s.cores||{}).some(Boolean))?'':_L('<div class="warnbox">هیچ هسته‌ای نصب نیست. از تب «هسته» rathole یا Backhaul را نصب کنید.</div>')}
+function loadTunnels(silent){return loadList(renderTunnels,silent)}
+function coreWarn(s){
+  if(s.pending_move?.length)return '<div class="warnbox">'+(LANG==='fa'?'بازیابی پورت کامل نیست. تغییرات این تانل‌ها متوقف شده است ':'Port recovery pending. Locked tunnels ')+esc(s.pending_move.join(', '))+' <button class="btn" data-retry-move>'+(LANG==='fa'?'تلاش مجدد':'Retry recovery')+'</button></div>';
+  if(s.cron_error)return '<div class="warnbox">'+esc(s.cron_error)+'</div>';return (s.core||s.bh_core||Object.values(s.cores||{}).some(Boolean))?'':_L('<div class="warnbox">هیچ هسته‌ای نصب نیست. از تب «هسته» rathole یا Backhaul را نصب کنید.</div>')}
 function renderTunnels(){
   const s=S.sys,el=$('#tab-tunnels');
   $('#hostName').textContent=s.hostname||'';
@@ -9308,10 +10843,7 @@ function renderTunnels(){
 }
 
 /* ---------------- overview: server info + traffic ---------------- */
-async function loadOverview(silent){
-  try{const d=await api('list');S.tunnels=d.tunnels;S.sys=d.system;renderOverview()}
-  catch(e){if(!silent)toast(e.message,'err')}
-}
+function loadOverview(silent){return loadList(renderOverview,silent)}
 function renderOverview(){
   const s=S.sys,el=$('#tab-overview');
   $('#hostName').textContent=s.hostname||'';
@@ -9388,12 +10920,18 @@ function fexact(n){return (+n||0).toLocaleString('en-US')+' bytes'}
 function trDate(t,o){try{return new Intl.DateTimeFormat(TR_LOC[LANG]||'en-GB',o).format(new Date(t*1000))}catch(e){return new Date(t*1000).toISOString().slice(0,10)}}
 async function loadTraffic(){
   if(!$('#tTraffic'))return;
-  const lg=LANG;try{S.tr=await api('traffic',{tz:-new Date().getTimezoneOffset(),cal:lg==='fa'?'jalali':'gregorian'});S.trLang=lg}catch(e){return}
+  const lg=LANG;try{S.tr=await api('traffic',{tz:-new Date().getTimezoneOffset(),cal:lg==='fa'?'jalali':'gregorian'});S.trLang=lg}catch(e){S.tr={ready:false};S.trLang=lg}
   renderTraffic();
 }
 function renderTraffic(){
   const d=S.tr,box=$('#tTraffic');if(!d||!box)return;
   if(S.trLang!==LANG){loadTraffic();return}
+  if(d.ready===false){
+    const msg={fa:'آمار مصرف موقتاً در دسترس نیست. پنل دوباره تلاش می‌کند.',en:'Traffic history is temporarily unavailable. The panel will retry.',zh:'流量记录暂时不可用，面板将重试。',ru:'Статистика трафика временно недоступна. Панель повторит попытку.'};
+    const wait={fa:'در انتظار اولین نمونهٔ معتبر شبکه',en:'Waiting for the first valid network sample',zh:'正在等待首个有效网络样本',ru:'Ожидание первого замера сети'};
+    box.innerHTML='<div class="warnbox">'+esc(d.waiting_sample?wait[LANG]||wait.en:msg[LANG]||msg.en)+'</div>';
+    return;
+  }
   const rg=S.trR||'30d';
   const cell=(t,o,note)=>'<div class="trc"><span class="trt" title="'+esc(t)+'">'+esc(t)+'</span>'+
     '<div class="trv"><span class="nd">'+ic('down','sm')+'</span><b class="ltr" title="'+fexact(o.rx)+'">'+fb2(o.rx)+'</b></div>'+
@@ -9401,7 +10939,8 @@ function renderTraffic(){
     '<div class="trs ltr" title="'+fexact(o.rx+o.tx)+'">Σ '+fb2(o.rx+o.tx)+'</div>'+(note?'<div class="trn">'+note+'</div>':'')+'</div>';
   const mName=t=>trDate(t+3*86400,{month:'long'});
   const part=_L('از شروع اندازه‌گیری');
-  box.innerHTML='<div class="trhd"><h3>'+_L('ترافیک مصرفی سرور')+'</h3><span class="trmeta">'+
+  const warn={fa:'ذخیرهٔ آمار ناموفق بود. فضای دیسک را بررسی کنید. پنل دوباره تلاش می‌کند.',en:'Traffic not saved. Check disk space. Retrying.',zh:'统计保存失败。请检查磁盘空间。正在重试。',ru:'Не удалось сохранить статистику. Проверьте место на диске. Повторяем попытку.'};
+  box.innerHTML=(d.unsaved?'<div class="warnbox">'+esc(warn[LANG]||warn.en)+'</div>':'')+'<div class="trhd"><h3>' +_L('ترافیک مصرفی سرور')+'</h3><span class="trmeta">'+
       (d.iface&&d.iface!=='*'?'<span class="ltr">'+esc(d.iface)+'</span> · ':'')+_L('اندازه‌گیری از')+' '+(d.since?esc(trDate(d.since,{year:'numeric',month:'short',day:'numeric'})):'-')+'</span></div>'+
     '<div class="trgrid">'+cell(_L('امروز'),d.today,d.since>d.day_start?part:'')+cell(_L('دیروز'),d.yesterday,d.since>d.day_start-86400?part:'')+
       cell(_L('۷ روز اخیر'),d.week,d.since>d.day_start-6*86400?part:'')+
@@ -9538,7 +11077,7 @@ $('#tab-tunnels').addEventListener('click',async e=>{
   if(a==='edit'){S.form=JSON.parse(JSON.stringify(t));go('form');return}
   if(a==='clone'){S.form=Object.assign(JSON.parse(JSON.stringify(t)),{clone_of:t.name,name:''});go('form');return}
   if(['restart','start','stop'].includes(a)){
-    await busy(b,async()=>{await api('action',{name,op:a});toast(_L('انجام شد'),'ok');await loadTunnels(true)});return}
+    await busy(b,async()=>{await api('action',{name,op:a,revision:t.revision});toast(_L('انجام شد'),'ok');await loadTunnels(true)});return}
   if(a==='ping'){await busy(b,async()=>{const d=await api('ping',{name});
     modal(_L('پینگ داخل لینک ')+({sit:'6to4',awg:'AmneziaWG'}[t.link||'gre']||(t.link||'gre').toUpperCase())+' → '+d.peer,'<div class="hint '+(d.ok?'ok':'err')+'" style="margin-bottom:8px">'+(d.ok?ic('check')+_L(' لینک شبکه برقرار است'):ic('x')+_L(' پاسخی نیامد (لینک، فایروال یا مسدود بودن پروتکل GRE=47 / IPIP=4 / 6to4=41 را چک کنید)'))+'</div><pre class="out">'+esc(d.text)+'</pre>')});return}
   if(a==='logs'){showLogs(name,'service');return}
@@ -9547,15 +11086,25 @@ $('#tab-tunnels').addEventListener('click',async e=>{
   if(a==='cron'){
     const cur=t.state.restart_cron||'';
     const ov=modal(_L('ری‌استارت خودکار ')+name,_L('<label class="f"><span>بازه</span><select id="cronSel">')+Object.keys(CRON).map(k=>'<option value="'+k+'"'+(k===cur?' selected':'')+'>'+CRON[k]+'</option>').join('')+_L('</select></label><div class="hint">فقط همین تانل ری‌استارت می‌شود و بقیه تانل‌ها قطع نمی‌شوند.</div>'),
-      [{text:_L('ذخیره'),cls:'p',fn:btn=>busy(btn,async()=>{await api('cron',{name,schedule:$('#cronSel').value});closeModal();toast(_L('ذخیره شد'),'ok');loadTunnels(true)})}]);
+      [{text:_L('ذخیره'),cls:'p',fn:btn=>busy(btn,async()=>{await api('cron',{name,revision:t.revision,previous:cur,schedule:$('#cronSel').value});closeModal();toast(_L('ذخیره شد'),'ok');loadTunnels(true)})}]);
     return}
   if(a==='raw'){await busy(b,async()=>{const d=await api('raw_get',{name});
+    if(d.readonly&&d.pending){
+      const box=modal(name,'<div class="warnbox">'+(LANG==='fa'?'نسخهٔ دستی بکاپ فقط برای بررسی است. با بایگانی آن، فایل فعال تغییر نمی‌کند.':'Review this backup. Archiving leaves the active configuration unchanged.')+'</div><pre class="out">'+esc(d.pending)+'</pre><button class="btn" id="saveCopy">'+(LANG==='fa'?'دانلود نسخهٔ دستی':'Download copy')+'</button>',
+        [{text:LANG==='fa'?'بایگانی بدون اجرا':'Archive without applying',cls:'p',fn:btn=>busy(btn,async()=>{
+          const r=await api('raw_save',{name,revision:d.revision,text:d.pending,archive_pending:true});closeModal();
+          alert(r.archived+(r.more?(LANG==='fa'?' — نسخهٔ بعدی را بررسی کنید':' — Review the next copy'):''))})}]);
+      $('#saveCopy',box).onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([d.pending]));a.download=name+'.raw';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)};
+      return
+    }
     if(d.readonly){modal(_L('اسکریپت ')+name+_L(' (فقط خواندنی)'),_L('<div class="warnbox">این اسکریپت از تنظیمات تانل ساخته می‌شود؛ برای تغییر از «ویرایش» استفاده کنید.</div><pre class="out">')+esc(d.text)+'</pre>');return}
-    modal(_L('ویرایش مستقیم کانفیگ ')+name,_L('<div class="warnbox">ویرایش پیشرفته. نسخه قبلی با پسوند .bak ذخیره می‌شود و بعد از ذخیره سرویس ری‌استارت می‌شود.')+(d.generated?_L(' توجه: این فایل از تنظیمات تانل ساخته می‌شود و با «ویرایش» فرم دوباره بازنویسی می‌شود.'):'')+'</div><textarea id="rawTxt" class="ltr" rows="18" spellcheck="false" style="font:12px/1.5 ui-monospace,Menlo,monospace">'+esc(d.text)+'</textarea>',
-      [{text:_L('ذخیره و ری‌استارت'),cls:'p',fn:btn=>busy(btn,async()=>{const r=await api('raw_save',{name,text:$('#rawTxt').value});closeModal();toast(r.warning?(_L('ذخیره شد ولی: ')+r.warning):_L('ذخیره شد'),r.warning?'err':'ok');loadTunnels(true)})}])});return}
+    const rawModal=modal(_L('ویرایش مستقیم کانفیگ ')+name,_L('<div class="warnbox">ویرایش پیشرفته. نسخه قبلی با پسوند .bak ذخیره می‌شود و بعد از ذخیره فقط سرویس روشن ری‌استارت می‌شود.')+(d.generated?_L(' توجه: این فایل از تنظیمات تانل ساخته می‌شود و با «ویرایش» فرم دوباره بازنویسی می‌شود.'):'')+'</div>' +(d.has_next?'<div class="hint">'+(LANG==='fa'?'دو نسخهٔ دستی برای بررسی وجود دارد. پس از ذخیره، ویرایش مستقیم را دوباره باز کنید.':'Two manual versions are waiting. Reopen this editor after saving to review the next one.')+'</div>':'')+(d.pending?'<button class="btn" id="pendingRaw">'+(LANG==='fa'?'نمایش نسخه دستی بکاپ برای بررسی قبل از ذخیره':'Review manual configuration from backup')+'</button>':'')+'<textarea id="rawTxt" class="ltr" rows="18" spellcheck="false" style="font:12px/1.5 ui-monospace,Menlo,monospace">'+esc(d.text)+'</textarea>',
+      [{text:_L('ذخیره'),cls:'p',fn:btn=>busy(btn,async()=>{const r=await api('raw_save',{name,revision:d.revision,text:$('#rawTxt').value});closeModal();if(r.warning)alert(r.warning);toast(r.warning?(_L('ذخیره شد ولی: ')+r.warning):_L('ذخیره شد'),r.warning?'err':'ok');loadTunnels(true)})}]);
+    if(d.pending)$('#pendingRaw',rawModal).onclick=()=>{$('#rawTxt',rawModal).value=d.pending}
+  });return}
   if(a==='delete'){
     modal(_L('حذف تانل'),_L('<p>تانل <b class="ltr">')+esc(name)+_L('</b> همراه با سرویس، اینترفیس لینک <span class="ltr">')+esc(t.dev)+_L('</span>، کرون‌ها و فایل‌هایش حذف شود؟</p>'),
-      [{text:_L('بله، حذف شود'),cls:'d',fn:btn=>busy(btn,async()=>{await api('delete',{name});closeModal();toast(_L('حذف شد'),'ok');loadTunnels()})},{text:_L('انصراف'),fn:closeModal}]);
+      [{text:_L('بله، حذف شود'),cls:'d',fn:btn=>busy(btn,async()=>{await api('delete',{name,revision:t.revision,previous:t.state.restart_cron});closeModal();toast(_L('حذف شد'),'ok');loadTunnels()})},{text:_L('انصراف'),fn:closeModal}]);
   }
 });
 async function portTest(name){
@@ -9567,9 +11116,9 @@ async function portTest(name){
     _L('<div class="stat"><span>پورت‌های سالم</span><b style="color:')+(d.ok_count===d.total?'var(--ok)':'var(--warn)')+'">'+d.ok_count+' / '+d.total+'</b></div></div>'+
     (d.gre_ok===false?_L('<div class="warnbox">لینک شبکه قطع است؛ تا لینک وصل نشود هیچ پورتی کار نمی‌کند (دامنه‌ها، فایروال یا مسدود بودن پروتکل لینک در دیتاسنتر را چک کنید؛ می‌توانید نوع لینک را عوض کنید).</div>'):'');
   const ctrlTxt={ok:_L('وصل'),token:_L('خطای توکن'),missing:_L('پورت در طرف مقابل نیست'),error:_L('خطا'),'':_L('لاگی نیست')};
-  const rows=d.rows.map(r=>'<div class="bk"><span class="dot '+(r.ok?'ok':'bad')+'"></span><div class="n"><b class="ltr">'+r.port+'/'+r.type+'</b> '+
+  const rows=d.rows.map(r=>'<div class="bk"><span class="dot '+(r.ok===null?'':r.ok?'ok':'bad')+'"></span><div class="n"><b class="ltr">'+r.port+'/'+r.type+'</b> '+
     '<span class="hint">'+(d.engine==='backhaul'?'':_L('تانل: ')+ctrlTxt[r.ctrl]+' · ')+(ir?(_L('باز روی ایران: ')+(r.listen?_L('بله'):_L('خیر'))+(r.e2e?' · '+_L('اتصال تا خارج: ')+(r.e2e==='ok'?_L('برقرار'):_L('برقرار نشد')):'')):(_L('سرویس محلی: ')+(r.probe==='ok'?_L('جواب می‌دهد'):r.probe==='refused'?_L('بسته است'):esc(r.probe))))+'</span>'+
-    (r.problems.length?'<div class="hint err">'+r.problems.map(esc).join(' · ')+'</div>':'<div class="hint ok">'+ic('check','sm')+_L(' سالم</div>'))+'</div></div>').join('');
+    (r.ok===null?'<div class="hint">'+_L('نامشخص')+'</div>':r.problems.length?'<div class="hint err">'+r.problems.map(esc).join(' · ')+'</div>':'<div class="hint ok">'+ic('check','sm')+_L(' سالم</div>'))+'</div></div>').join('');
   modal(_L('تست پورت‌های ')+name,head+'<div class="card" style="padding:4px 12px">'+rows+'</div>'+
     '<div class="hint" style="margin-top:8px">'+(ir?_L('سمت ایران: بررسی می‌شود که تانل هر پورت وصل است، پورت باز است و اتصال تا سرویس سمت خارج می‌رسد.'):_L('سمت خارج: بررسی می‌شود که تانل هر پورت وصل است و سرویس اصلی (مثلا Xray) روی این سرور به آن پورت جواب می‌دهد.'))+(d.engine==='backhaul'?_L(' «اتصال‌های تانل» تعداد اتصال‌های برقرار بین دو سرور روی پورت تانل است.'):_L(' همه موارد همین لحظه بررسی می‌شوند؛ سمت ایران برای هر پورت یک اتصال آزمایشی تا سرور خارج زده می‌شود.'))+'</div>',
     [{text:_L('تست دوباره'),cls:'p',fn:btn=>busy(btn,()=>portTest(name))}]);
@@ -9597,7 +11146,7 @@ function renderForm(){
   const e=S.form,edit=!!(e&&e.name),clone=!!(e&&e.clone_of);
   const f=e?{role:e.role,port:clone?'':e.port,local_domain:e.local_domain,remote_domain:e.remote_domain,gre_ip:e.gre_ip,peer_ip:e.peer_ip,mtu:e.mtu||1476,token:e.token,nodelay:e.nodelay,heartbeat:e.heartbeat,retry:e.retry||1,ipv6:e.ipv6,mode:e.mode||'gre',cdn_domain:e.cdn_domain||'',cdn_tls:e.mode==='cdn'?!!e.cdn_tls:true,services:(e.services||[]).map(s=>({port:s.port,type:s.type})),
       engine:e.engine||'rathole',transport:e.engine==='backhaul'?(e.transport||'tcpmux'):'tcpmux',keepalive:e.keepalive||75,channel_size:e.channel_size||2048,mux_con:e.mux_con||8,mux_version:e.mux_version||1,conn_pool:e.conn_pool||8,aggressive:!!e.aggressive,dial_timeout:e.dial_timeout||10,edge_ip:e.edge_ip||'',remote_host:e.remote_host||'',
-      link:e.link||'gre',protocol:e.protocol||'tcp',tcp_mux:e.tcp_mux!==false,pool:e.pool||8,gtransport:e.engine==='gost'?(e.transport||'tls'):'tls',obfs:e.obfs||'',xsec:e.xsec||'reality',sni:e.sni||'www.speedtest.net',fec:e.fec||'',faketcp:!!e.faketcp,mptcp:!!e.mptcp,mptcp_ips:(e.mptcp_ips||[]).join(', '),dns_domain:e.dns_domain||'',resolver:e.resolver||'udp:8.8.8.8:53',icmp_quiet:!!e.icmp_quiet}
+      link:e.link||'gre',protocol:e.protocol||'tcp',tcp_mux:e.tcp_mux!==false,pool:e.pool??8,gtransport:e.engine==='gost'?(e.transport||'tls'):'tls',obfs:e.obfs||'',xsec:e.xsec||'reality',sni:e.sni||'www.speedtest.net',fec:e.fec||'',faketcp:!!e.faketcp,mptcp:!!e.mptcp,mptcp_ips:(e.mptcp_ips||[]).join(', '),dns_domain:e.dns_domain||'',resolver:e.resolver||'udp:8.8.8.8:53',icmp_quiet:!!e.icmp_quiet}
     :{role:'iran',port:'',local_domain:'',remote_domain:'',gre_ip:'',peer_ip:'',mtu:1476,token:randTok(),nodelay:true,heartbeat:0,retry:1,ipv6:false,mode:'gre',cdn_domain:'',cdn_tls:true,services:[],
       engine:'rathole',transport:'tcpmux',keepalive:75,channel_size:2048,mux_con:8,mux_version:1,conn_pool:8,aggressive:false,dial_timeout:10,edge_ip:'',remote_host:'',
       link:'gre',protocol:'tcp',tcp_mux:true,pool:8,gtransport:'tls',obfs:'',xsec:'reality',sni:'www.speedtest.net',fec:'',faketcp:false,mptcp:false,mptcp_ips:'',dns_domain:'',resolver:'udp:8.8.8.8:53',icmp_quiet:false};
@@ -9677,7 +11226,7 @@ function renderForm(){
   S.ff.engine=f.engine;
   setRole(f.role,edit);setEngine(f.engine,edit||clone);renderSvcs();
   $('#engSeg').onclick=ev=>{const b=ev.target.closest('button');if(!b||edit||clone)return;collect();setEngine(b.dataset.e,false)};
-  $('[name=link]').onchange=()=>{linkHint();greHint()};
+  $('[name=link]').onchange=()=>{linkHint(true);greHint()};
   $('[name=transport]').onchange=()=>{S.ff.transport=$('[name=transport]').value;collect();setEngine(S.ff.engine,edit||clone)};
   $('#modeSeg').onclick=ev=>{const b=ev.target.closest('button');if(!b)return;collect();
     if(b.dataset.m==='cdn'&&!(+S.ff.heartbeat>0)){S.ff.heartbeat=(S.ff.role==='iran'&&S.ff.engine!=='backhaul')?30:40;$('[name=heartbeat]').value=S.ff.heartbeat}
@@ -9740,6 +11289,7 @@ function setEngine(e,locked){
   $('#lPort').textContent=(e==='iptables'||e==='icmp')?_L('شماره تانل'):_L('پورت تانل');
   if(!(S.form&&S.form.name))$('#portHint').textContent=(e==='iptables'||e==='icmp')?_L('فقط برای نام‌گذاری (10 تا 65535)؛ پورتی باز نمی‌شود.'):e==='hysteria'?_L('پورت UDP تانل (با Fake TCP، پورت TCP)؛ باید در هر دو سرور یکی باشد.'):e==='dnstt'?_L('پورت UDP داخلی سرور خارج؛ کاربرها به آن وصل نمی‌شوند. در هر دو سرور یکی باشد.'):_L('باید در هر دو سرور یکی باشد.');
   $('#bulkType').querySelector('option[value=udp],option:nth-child(2)').disabled=!!E.noudp;
+  if(E.noudp&&$('#bulkType').value==='udp')$('#bulkType').value='tcp';
   const tr=$('[name=transport]').value,mux=/mux$/.test(tr),ws=/^ws/.test(tr);
   $$('.bh-ir').forEach(x=>x.classList.toggle('hidden',!ir));$$('.bh-kh').forEach(x=>x.classList.toggle('hidden',ir));
   $$('.bh-mux').forEach(x=>x.classList.toggle('hidden',!mux));
@@ -9749,7 +11299,7 @@ function setEngine(e,locked){
   $('#lHb').parentNode.classList.toggle('hidden',bh&&!ir);
   const hbIn=$('[name=heartbeat]');
   if(bh){$('#hbHint').textContent=_L('Heartbeat سرور Backhaul (ثانیه، حداقل 1). پیش‌فرض 40.');$('#lHb').textContent=_L('Heartbeat (ثانیه)');
-    if(ir&&(hbIn.value==='30'||hbIn.value==='0'||hbIn.value===''))hbIn.value='40'}
+    if(hbIn.value==='0'||hbIn.value==='')hbIn.value='40'}
   else{$('#lHb').textContent=ir?_L('Heartbeat interval (ثانیه)'):_L('Heartbeat timeout (ثانیه)');
     $('#hbHint').textContent=ir?_L('پیش‌فرض 0 (خاموش؛ قطعی را TCP keepalive تشخیص می‌دهد). اگر روشن می‌کنید، سمت خارج باید بیشتر از ایران باشد (مثلا ایران 30، خارج 40).'):_L('پیش‌فرض 0 (خاموش). اگر روشن می‌کنید، باید از مقدار سمت ایران بیشتر باشد، نه مساوی (ایران 30 → خارج 40). دو طرف 0 هم درست است.');
     if(hbIn.value==='40'&&!(S.form&&S.form.name))hbIn.value='0'}
@@ -9785,11 +11335,13 @@ function setMode(m){
     (bh?_L('<br>• روی سرور خارج می‌توانید یک IP تمیز کلادفلر را در «Edge IP» بگذارید تا اتصال به آن IP برود.<br>• Heartbeat سمت ایران زیر 80 ثانیه بماند (پیش‌فرض 40).'):_L('<br>• Heartbeat حتما روشن بماند (ایران 30، خارج 40)؛ کلادفلر اتصال بیکار را بعد از 100 ثانیه قطع می‌کند.'));
   if(!cdn){greHint();linkHint()}
 }
-function linkHint(){
+function linkHint(changed=false){
   const lk=$('[name=link]').value,el=$('#linkHint');
   el.textContent={gre:_L('پیش‌فرض و رایج. اگر دیتاسنتر GRE را بست، IPIP یا 6to4 را امتحان کنید.'),ipip:_L('سبک‌تر از GRE (سربار 20 بایت). بعضی دیتاسنترها که GRE را می‌بندند IPIP را باز می‌گذارند.'),sit:_L('IPv6 داخل IPv4. آدرس داخلی IPv6 خودکار از IP داخلی ساخته می‌شود. (برای iptables قابل استفاده نیست)'),awg:_L('وایرگارد مبهم‌شده: لینک رمزنگاری‌شده که DPI تشخیصش نمی‌دهد. کلیدها و تنظیمات ابهام خودکار از توکن ساخته می‌شوند. پورت UDP لینک = پورت تانل + 10000 (روی هر دو سرور باز باشد). هسته AmneziaWG باید روی هر دو سرور نصب باشد.')}[lk];
   const mt=$('[name=mtu]'),mt2=$('[name=mtu2]'),def={gre:'1476',ipip:'1480',sit:'1480',awg:'1380'};
-  [mt,mt2].forEach(x=>{if(['1476','1480','1380',''].indexOf(x.value)>=0)x.value=def[lk]});
+  const previous=el.dataset.link;
+  [mt,mt2].forEach(x=>{if(!x.value||(changed&&x.value===def[previous]))x.value=def[lk]});
+  el.dataset.link=lk;
 }
 function greHint(){
   const v=$('[name=gre_ip]').value,h=$('#greHint'),c=calc30(v),ir=S.ff.role==='iran';
@@ -9808,13 +11360,20 @@ function renderSvcs(){
   $$('[data-del]',l).forEach(x=>x.onclick=()=>{S.ff.services.splice(+x.dataset.del,1);renderSvcs()});
 }
 function addBulk(){
-  const v=$('#bulkPorts').value,ty=$('#bulkType').value;let n=0;
-  v.split(/[,\s،]+/).filter(Boolean).forEach(p=>{
-    if(/^\d+-\d+$/.test(p)){const [a,b]=p.split('-').map(Number);if(b-a>200){toast(_L('بازه حداکثر 200 پورت'),'err');return}for(let i=a;i<=b;i++)push(i)}
-    else push(p)});
-  function push(p){p=+p;if(!(p>22&&p<=65535)){toast(_L('پورت ')+p+_L(' نامعتبر است'),'err');return}
-    if(S.ff.services.some(s=>+s.port===p&&s.type===ty))return;S.ff.services.push({port:p,type:ty});n++}
-  $('#bulkPorts').value='';renderSvcs();if(n)toast(n+_L(' پورت اضافه شد'),'ok');
+  const input=$('#bulkPorts'),ty=$('#bulkType').value;
+  const tokens=input.value.split(/[,\s،]+/).filter(Boolean);
+  const added=new Set(),existing=new Set(S.ff.services.filter(s=>s.type===ty).map(s=>+s.port));
+  if(!tokens.length){toast(_L('حداقل یک پورت سرویس اضافه کنید'),'err');return false}
+  for(const token of tokens){
+    const m=/^(\d+)(?:-(\d+))?$/.exec(token);
+    const a=m?Number(m[1]):0,b=m&&m[2]?Number(m[2]):a;
+    if(a<23||a>b||b>65535){toast(_L('پورت ')+token+_L(' نامعتبر است'),'err');return false}
+    if(b-a+1>200){toast(_L('بازه حداکثر 200 پورت'),'err');return false}
+    for(let i=a;i<=b;i++)if(!existing.has(i))added.add(i);
+  }
+  for(const port of added)S.ff.services.push({port,type:ty});
+  input.value='';renderSvcs();if(added.size)toast(added.size+_L(' پورت اضافه شد'),'ok');
+  return true;
 }
 function copyText(t){
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(()=>toast(_L('کپی شد'),'ok'),()=>toast(_L('کپی نشد'),'err'));return}
@@ -9853,6 +11412,8 @@ function validateForm(){
   else{need('local_domain',_L('دامنه همین سرور را وارد کنید'));need('remote_domain',_L('دامنه سرور مقابل را وارد کنید'));need('gre_ip',_L('IP داخلی را وارد کنید'))}
   if(!E.notoken)need('token',_L('توکن را وارد کنید'));
   if(ok&&E.noudp&&f.services.some(s=>s.type==='udp')){fieldErr('services',E.label+_L(' فقط پورت tcp را پشتیبانی می‌کند'));ok=false}
+  if(ok&&f.engine==='icmp'&&new Set(f.services.map(s=>+s.port)).size!==f.services.length){
+    fieldErr('services',LANG==='fa'?'در ICMP هر شماره پورت فقط یک بار قابل استفاده است':'Use each ICMP port number only once');ok=false}
   if(ok&&!f.services.length){fieldErr('services',_L('حداقل یک پورت سرویس اضافه کنید'));ok=false}
   if(ok&&clone){
     const s=S.src;
@@ -9874,14 +11435,15 @@ function collect(){
     link:f.link.value,protocol:f.protocol.value,tcp_mux:f.tcp_mux.checked,pool:f.pool.value.trim(),gtransport:f.gtransport.value,obfs:f.obfs.value.trim(),xsec:f.xsec.value,sni:f.sni.value.trim(),fec:f.fec.value,faketcp:f.faketcp.checked,mptcp:f.mptcp.checked,mptcp_ips:f.mptcp_ips.value.trim(),
     dns_domain:f.dns_domain.value.trim().toLowerCase(),resolver:f.resolver.value.trim(),icmp_quiet:f.icmp_quiet.checked});
   if(S.ff.engine==='gost')S.ff.transport=S.ff.gtransport;
+  else if(!['backhaul','rathole'].includes(S.ff.engine))S.ff.transport=S.form?.transport||'tls';
   if(ir)f.mtu.value=S.ff.mtu;else f.mtu2.value=S.ff.mtu;
 }
 async function submitForm(ev){
   ev.preventDefault();collect();clearAllErr();
-  if($('#bulkPorts').value.trim())addBulk();
+  if($('#bulkPorts').value.trim()&&!addBulk())return;
   if(!validateForm())return;
   const edit=!!(S.form&&S.form.name),p=Object.assign({},S.ff);
-  if(edit)p.name=S.form.name;
+  if(edit){p.name=S.form.name;p.revision=S.form.revision}
   if(S.src)p.clone_of=S.src.clone_of;
   if(edit&&String(p.port).trim()!==String(S.form.port)&&!S.portOk){
     return modal(_L('تغییر پورت تانل'),'<p>'+_L('پورت از ')+'<b class="ltr">'+esc(S.form.port)+'</b>'+_L(' به ')+'<b class="ltr">'+esc(p.port)+'</b>'+
@@ -9889,13 +11451,14 @@ async function submitForm(ev){
       '<div class="warnbox">'+_L('همین تغییر پورت را روی سرور مقابل هم انجام دهید؛ تا آن موقع تانل وصل نمی‌شود.')+'</div>',
       [{text:_L('تغییر پورت'),cls:'p',fn:()=>{closeModal();S.portOk=true;try{submitForm(ev)}finally{S.portOk=false}}},{text:_L('انصراف'),fn:closeModal}]);
   }
-  const log=$('#createLog');
+  const log=$('#createLog'),submittedForm=$('#tf');
   await busy($('#saveBtn'),async()=>{
     let d;
     try{d=await api(edit?'update':'create',p)}catch(err){if(!mapErr(err.fa||err.message,err.message))throw err;toast(err.message,'err');return}
+    if(S.tab!=='form'||$('#tf')!==submittedForm)return;
     if(edit&&d.renamed_from){toast(_L('پورت عوض شد؛ تانل جدید: ')+d.name,'ok');(d.log||[]).filter(x=>x.indexOf(_L('هشدار'))===0||x.indexOf(_L('خطای systemd'))===0).forEach(x=>toast(x,'err'));S.form=null;go('tunnels');return}
     if(edit){toast(d.gre_rebuilt?_L('ذخیره شد؛ لینک شبکه دوباره ساخته شد'):_L('ذخیره شد و سرویس ری‌استارت شد'),'ok');if(d.warning)toast(d.warning,'err');(d.log||[]).filter(x=>x.indexOf(_L('هشدار'))===0).forEach(x=>toast(x,'err'));S.form=null;go('tunnels')}
-    else{log.classList.remove('hidden');log.textContent=(d.log||[]).join('\n');toast(_L('تانل ')+d.name+_L(' ساخته شد'),'ok');setTimeout(()=>{S.form=null;go('tunnels')},1800)}
+    else{log.classList.remove('hidden');log.textContent=(d.log||[]).join('\n');toast(_L('تانل ')+d.name+_L(' ساخته شد'),'ok');clearTimeout(S.formTimer);S.formTimer=setTimeout(()=>{if(S.tab==='form'&&$('#tf')===submittedForm){S.form=null;go('tunnels')}},1800)}
   });
 }
 
@@ -9913,7 +11476,7 @@ async function renderCore(){
    '<div style="margin-top:10px"><button class="btn" id="dlBtn">'+_L('دانلود از مخزن NETIFAY')+'</button> <span class="hint">'+_L('نسخه سازگار با این سرور خودکار انتخاب می‌شود. سرور باید به github.com دسترسی داشته باشد.')+'</span></div>'+coreDelBtn(c.installed,'rathole')+'</div>'+
    _L('<h2 style="margin-top:28px">هسته Backhaul</h2><div class="card" id="bhCoreBox"><span class="spin"></span></div>')+
    _L('<h2 style="margin-top:28px">هسته‌های دیگر</h2><div id="genCores"><div class="card"><span class="spin"></span></div></div>')+
-   _L('<h3>اعمال هسته جدید</h3><div class="card"><div class="hint" style="margin-bottom:8px">بعد از تعویض هسته، همه تانل‌ها باید ری‌استارت شوند.</div><button class="btn" id="raBtn">ری‌استارت همه تانل‌ها</button><pre class="out hidden" id="raOut" style="margin-top:10px"></pre></div></div>');
+   '<h3>'+_L('اعمال هسته جدید')+'</h3><div class="card"><button class="btn" id="raBtn">'+({fa:'ری‌استارت فقط تانل‌های روشن',en:'Restart active tunnels only',ru:'Перезапустить только активные туннели',zh:'仅重启运行中的隧道'})[LANG]+'</button><pre class="out hidden" id="raOut" style="margin-top:10px"></pre></div></div>' ;
   $('#upBtn').onclick=e=>{const f=$('#coreFile').files[0];if(!f){toast(_L('فایلی انتخاب نشده'),'err');return}
     busy(e.currentTarget,async()=>{const d=await api('core_upload',null,{body:f,headers:{'Content-Type':'application/octet-stream'}});toast(_L('نصب شد: ')+(d.version||''),'ok');renderCore()})};
   $('#dlBtn').onclick=e=>busy(e.currentTarget,async()=>{const d=await api('core_download');toast(_L('نصب شد: ')+(d.version||''),'ok');renderCore()});
@@ -10001,16 +11564,16 @@ async function renderSsl(){
     if(a==='renew')return busy(b,async()=>{const r=await api('ssl_renew',{domain:dom});modal(_L('تمدید ')+dom,'<pre class="out">'+esc(r.text||'')+'</pre>');renderSsl()});
     if(a==='force')return modal(_L('تمدید اجباری'),'<p>'+_L('گواهی همین الان دوباره صادر شود؟ Let\'s Encrypt برای هر دامنه در هفته محدودیت تعداد دارد؛ فقط وقتی لازم است بزنید.')+'</p>',[{text:_L('تمدید کن'),cls:'p',fn:x=>busy(x,async()=>{const r=await api('ssl_renew',{domain:dom,force:true});closeModal();modal(_L('تمدید ')+dom,'<pre class="out">'+esc(r.text||'')+'</pre>');renderSsl()})},{text:_L('انصراف'),fn:closeModal}]);
     if(a==='dl')return busy(b,()=>downloadSsl(dom));
-    if(a==='tpl'){const sel=$('select',b.parentNode);return busy(b,async()=>{await api('ssl_template',{domain:dom,template:sel.value});toast(_L('قالب سایت عوض شد'),'ok');renderSsl()})}
+    if(a==='tpl'){const sel=$('select',b.parentNode);return busy(b,async()=>{await api('ssl_template',{domain:dom,template:sel.value,revision:b.closest('[data-dom]').dataset.revision});toast(_L('قالب سایت عوض شد'),'ok');renderSsl()})}
     if(a==='del')return modal(_L('حذف سایت ')+dom,'<p>'+_L('سایت پوششی و تنظیم nginx این دامنه حذف شود؟')+'</p><label class="sw"><span>'+_L('گواهی SSL هم حذف شود')+' <span class="hint">'+_L('اگر Xray از این گواهی استفاده می‌کند، تیک نزنید')+'</span></span><input type="checkbox" id="delCert"></label>',
-      [{text:_L('حذف'),cls:'d',fn:x=>busy(x,async()=>{await api('ssl_delete',{domain:dom,cert:$('#delCert').checked});closeModal();toast(_L('حذف شد'),'ok');renderSsl()})},{text:_L('انصراف'),fn:closeModal}]);
+      [{text:_L('حذف'),cls:'d',fn:x=>busy(x,async()=>{await api('ssl_delete',{domain:dom,revision:b.closest('[data-dom]').dataset.revision,cert:$('#delCert').checked});closeModal();toast(_L('حذف شد'),'ok');renderSsl()})},{text:_L('انصراف'),fn:closeModal}]);
   };
 }
 function sslCard(it){
   const c=it.cert||{},dl=c.days_left,col=dl==null?'var(--mut)':dl<10?'var(--bad)':dl<30?'var(--warn)':'var(--ok)';
   const cp=(v)=>'<button type="button" class="btn sm sq" data-s="copy" data-v="'+esc(v)+'" title="'+_L('کپی')+'">'+ic('copy','sm')+'</button>';
   const url=it.site&&!it.https_local?'https://'+it.domain+(+it.https_port===443?'':':'+it.https_port)+'/':'';
-  return '<div class="card" style="margin-bottom:10px" data-dom="'+esc(it.domain)+'"><div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:6px"><b class="ltr">'+esc(it.domain)+'</b>'+
+  return '<div class="card" style="margin-bottom:10px" data-dom="'+esc(it.domain)+'" data-revision="'+esc(it.revision)+'"><div class="inline" style="justify-content:space-between;flex-wrap:wrap;gap:6px"><b class="ltr">'+esc(it.domain)+'</b>'+
     (c.exists?'<span style="color:'+col+'">'+ic('lock','sm')+' '+(dl==null?'':(dl>=0?_L('اعتبار: ')+dl+_L(' روز دیگر'):_L('منقضی شده')))+'</span>':'<span style="color:var(--bad)">'+_L('گواهی ندارد')+'</span>')+'</div>'+
     '<dl class="kv">'+(c.issuer?'<dt>'+_L('صادرکننده')+'</dt><dd>'+esc(c.issuer)+'</dd>':'')+
     (c.expires?'<dt>'+_L('انقضا')+'</dt><dd>'+fdate(c.expires)+'</dd>':'')+
@@ -10068,6 +11631,7 @@ async function renderClient(edit){
    '<div class="hint">'+_L('با کاما جدا کنید. <span class="ltr">2070</span> = همان پورت روی مقصد، <span class="ltr">8443>443</span> = پورت 8443 این سرور به 443 مقصد، <span class="ltr">/udp</span> یا <span class="ltr">/both</span> برای UDP.')+'</div></label>'+
    '<div class="inline" style="gap:8px;margin-top:6px"><button class="btn p" id="clGo">'+ic(ed?'check':'plus')+(ed?_L('ذخیره تغییرات'):_L('ساخت کلاینت'))+'</button>'+(ed?'<button type="button" class="btn" id="clCancel">'+_L('انصراف')+'</button>':'')+'</div>'+
    '<pre class="out hidden" id="clLog" style="margin-top:10px"></pre></form>'+
+   (d.errors||[]).map(msg=>'<div class="warnbox">'+esc(msg)+'</div>').join('')+
    '<h3>'+ic('link')+' '+_L('کلاینت‌ها')+'</h3><div id="clList" class="grid">'+(d.items.length?d.items.map(clCard).join(''):'<div class="card"><div class="hint">'+_L('هنوز کلاینتی ساخته نشده است.')+'</div></div>')+'</div></div>';
   const f=$('#clF');
   const th=()=>{
@@ -10088,7 +11652,7 @@ async function renderClient(edit){
   f.onsubmit=e=>{e.preventDefault();
     const p={name:f.name.value.trim().toLowerCase(),type:typ,kind,dest:f.dest.value.trim(),ports:f.ports.value.trim(),config:f.config.value,
       socks_port:f.socks_port.value.trim(),route_svc:typ==='v2ray'?'':f.route_svc.value.trim(),
-      ovpn_user:f.ovpn_user.value,ovpn_pass:f.ovpn_pass.value,edit:!!ed};
+      ovpn_user:f.ovpn_user.value,ovpn_pass:f.ovpn_pass.value,edit:!!ed,revision:ed?.revision};
     if(kind==='forward'&&(!p.name||!p.dest||!p.ports)){toast(_L('نام، آدرس مقصد و پورت‌ها را وارد کنید'),'err');return}
     if(kind==='outbound'&&(!p.name||(!p.socks_port&&!p.route_svc))){toast(_L('نام و پورت SOCKS (یا نام سرویس) را وارد کنید'),'err');return}
     if(!ed&&!p.config.trim()){toast(_L('کانفیگ را وارد کنید یا فایلش را انتخاب کنید'),'err');return}
@@ -10101,9 +11665,9 @@ async function renderClient(edit){
     if(a==='edit'){renderClient(n);return}
     if(a==='logs')return busy(b,async()=>{const r=await api('cl_logs',{name:n});modal(_L('لاگ کلاینت ')+n,'<pre class="out">'+esc(r.text)+'</pre>')});
     if(a==='test')return busy(b,async()=>{const r=await api('cl_test',{name:n});clTestModal(n,r)});
-    if(a==='restart'||a==='start'||a==='stop')return busy(b,async()=>{await api('cl_action',{name:n,op:a});toast(_L('انجام شد'),'ok');setTimeout(()=>renderClient(),800)});
+    if(a==='restart'||a==='start'||a==='stop')return busy(b,async()=>{await api('cl_action',{name:n,op:a,revision:b.closest('[data-cl]').dataset.revision});toast(_L('انجام شد'),'ok');setTimeout(()=>renderClient(),800)});
     if(a==='del')return modal(_L('حذف کلاینت ')+n,'<p>'+_L('سرویس، قوانین فایروال و فایل‌های این کلاینت حذف می‌شوند و پورت‌هایش آزاد می‌شوند.')+'</p>',
-      [{text:_L('حذف'),cls:'d',fn:x=>busy(x,async()=>{await api('cl_delete',{name:n});closeModal();toast(_L('حذف شد'),'ok');renderClient()})},{text:_L('انصراف'),fn:closeModal}]);
+      [{text:_L('حذف'),cls:'d',fn:x=>busy(x,async()=>{await api('cl_delete',{name:n,revision:b.closest('[data-cl]').dataset.revision});closeModal();toast(_L('حذف شد'),'ok');renderClient()})},{text:_L('انصراف'),fn:closeModal}]);
   };
 }
 function clCard(it){
@@ -10112,7 +11676,7 @@ function clCard(it){
   const sm=it.summary||{};
   const remote=it.type==='v2ray'?(sm.protocol||'')+(sm.network?' · '+sm.network:'')+(sm.security&&sm.security!=='none'?' · '+sm.security:'')+' → '+(sm.address||'')+':'+(sm.port||''):(sm.remote||'');
   const hs=it.type==='wireguard'&&it.handshake!=null?(it.handshake>=0?it.handshake+_L(' ثانیه پیش'):_L('هنوز نه')):'';
-  return '<div class="card" data-cl="'+esc(it.name)+'"><div class="inline" style="justify-content:space-between;gap:6px;flex-wrap:wrap"><b class="ltr">'+esc(it.name)+'</b><span class="badge">'+CLT[it.type]+'</span>'+st+'</div>'+
+  return '<div class="card" data-cl="'+esc(it.name)+'" data-revision="'+esc(it.revision)+'"><div class="inline" style="justify-content:space-between;gap:6px;flex-wrap:wrap"><b class="ltr">'+esc(it.name)+'</b><span class="badge">'+CLT[it.type]+'</span>'+st+'</div>'+
    '<dl class="kv"><dt>'+_L('کانفیگ')+'</dt><dd class="ltr" style="word-break:break-all">'+esc(remote)+(sm.remark?' <span class="hint">('+esc(sm.remark)+')</span>':'')+'</dd>'+
    (it.kind==='outbound'?'<dt>'+_L('کاربرد')+'</dt><dd>'+_L('خروجی اینترنت')+'</dd>'+(it.socks_port?'<dt>SOCKS</dt><dd class="ltr">127.0.0.1:'+esc(it.socks_port)+(it.gw&&it.gw!=='active'?' <span style="color:var(--bad)">('+esc(it.gw)+')</span>':'')+'</dd>':'')+(it.route_svc?'<dt>'+_L('سرویس')+'</dt><dd class="ltr">'+esc(it.route_svc)+'</dd>':'')
      :'<dt>'+_L('مقصد')+'</dt><dd class="ltr">'+esc(it.dest)+'</dd>')+
@@ -10149,7 +11713,8 @@ async function renderBackup(){
    _L('<div class="hint" style="margin-bottom:8px">فایل <span class="ltr">.tar.gz</span> بکاپ NETIFAY را انتخاب کنید. بعد از آپلود، لیست تانل‌ها و وضعیت هسته هر کدام را می‌بینید و انتخاب می‌کنید کدام‌ها بازیابی شوند.</div>')+
    '<div class="inline"><input type="file" id="bkFile" accept=".gz,.tgz,application/gzip,application/x-gzip"><button class="btn p" id="bkUp">'+ic('upload')+_L('آپلود و بررسی</button></div></div>')+
    '<h3>'+ic('file')+_L(' بکاپ‌های روی سرور</h3><div class="card" id="bkList">')+
-   (d.items.length?d.items.map(b=>'<div class="bk" data-n="'+esc(b.name)+'"><div class="n"><div class="ltr" style="text-align:right">'+esc(b.name)+
+   (d.errors||[]).map(msg=>'<div class="warnbox">'+esc(msg)+'</div>').join('')+
+   (d.items.length?d.items.map(b=>'<div class="bk" data-n="'+esc(b.name)+'" data-revision="'+esc(b.revision)+'"><div class="n"><div class="ltr" style="text-align:right">'+esc(b.name)+
      (b.name.startsWith('auto-before-restore')?_L(' <span class="badge" style="font-size:11px">خودکار</span>'):'')+'</div><div class="hint">'+fdate(b.mtime)+' · '+fb(b.size)+'</div></div>'+
      '<button class="btn sm p" data-b="restore">'+ic('refresh')+_L('بازیابی</button><button class="btn sm" data-b="dl" title="دانلود">')+ic('download')+_L('</button><button class="btn sm d" data-b="del" title="حذف">')+ic('trash')+'</button></div>').join('')
      :_L('<div class="hint">هنوز بکاپی روی سرور نیست.</div>'))+
@@ -10165,7 +11730,7 @@ async function renderBackup(){
   $('#bkList').addEventListener('click',async e=>{
     const b=e.target.closest('button[data-b]');if(!b)return;const n=b.closest('[data-n]').dataset.n;
     if(b.dataset.b==='dl')busy(b,()=>downloadBackup(n));
-    if(b.dataset.b==='del')modal(_L('حذف بکاپ'),'<p class="ltr">'+esc(n)+_L('</p><div class="hint">این فایل برای همیشه پاک می‌شود.</div>'),[{text:_L('حذف'),cls:'d',fn:x=>busy(x,async()=>{await api('backup_delete',{name:n});closeModal();toast(_L('حذف شد'),'ok');renderBackup()})},{text:_L('انصراف'),fn:closeModal}]);
+    if(b.dataset.b==='del')modal(_L('حذف بکاپ'),'<p class="ltr">'+esc(n)+_L('</p><div class="hint">این فایل برای همیشه پاک می‌شود.</div>'),[{text:_L('حذف'),cls:'d',fn:x=>busy(x,async()=>{await api('backup_delete',{name:n,revision:b.closest('[data-n]').dataset.revision});closeModal();toast(_L('حذف شد'),'ok');renderBackup()})},{text:_L('انصراف'),fn:closeModal}]);
     if(b.dataset.b==='restore')busy(b,async()=>{const r=await api('backup_info',{name:n});restoreDialog(n,r)});
   });
 }
@@ -10187,30 +11752,41 @@ function restoreDialog(name,info){
       _L('این تانل‌ها به هسته‌ای نیاز دارند که روی این سرور نصب نیست و تا نصب نشود بازیابی نمی‌شوند: ')+
       nk.map(k=>'<b>'+esc(k)+'</b> <span class="ltr">('+nocore[k].map(esc).join(', ')+')</span>').join(_L('، '))+
       '<div style="margin-top:8px"><button type="button" class="btn sm" id="rGoCore">'+ic('cpu')+_L('رفتن به تب هسته</button></div></div>'):'')+
+    (info.damaged&&info.damaged.length?'<div class="warnbox">'+
+      (LANG==='fa'?'فقط برای بازیابی دستی در پوشه recovery نگه‌داری شده‌اند':'Manual recovery only (recovery folder)')+
+      ' — '+info.damaged.map(esc).join(', ')+'</div>':'')+
     (info.has_core?'<div class="hint" style="margin:6px 0">'+ic('info','sm')+_L(' این بکاپ قدیمی هسته هم دارد؛ هسته‌های داخل بکاپ نادیده گرفته می‌شوند و فقط تانل‌ها بازیابی می‌شوند.</div>'):'')+
     (ts.length?_L('<div class="inline" style="justify-content:space-between;margin:12px 0 4px"><b>تانل‌ها</b><span><button type="button" class="btn sm" id="rAll">همه</button> <button type="button" class="btn sm" id="rNone">هیچ</button></span></div>')+
       ts.map(t=>{const st=RST[t.status]||['bad',t.status];return '<label class="sw" style="align-items:flex-start'+(can(t)?'':';opacity:.75')+'"><span>'+
         '<span class="ltr"><b>'+esc(t.name)+'</b></span> <span class="badge" style="background:var(--bg2);border:1px solid var(--line)">'+esc(t.label)+'</span> '+
         '<span class="tag-'+(st[0]==='ok'?'ok':st[0]==='warn'?'':'no')+'" style="font-size:12px'+(st[0]==='warn'?';color:var(--warn-t)':'')+'">'+st[1]+'</span>'+
+        (t.custom?'<div class="hint">'+(LANG==='fa'?'نسخه دستی بکاپ پس از بازیابی در ویرایش مستقیم برای بررسی آماده است.':'Review and apply the archived manual changes in the raw editor after restore.')+'</div>':'')+
         (t.msg&&!can(t)?'<div class="hint" style="margin:2px 0 0">'+esc(t.msg)+'</div>':'')+'</span>'+
         '<input type="checkbox" class="rsel" value="'+esc(t.name)+'"'+(can(t)?' checked':' disabled')+'></label>'}).join('')
      :_L('<div class="hint">این بکاپ تانلی ندارد.</div>'))+
-    _L('<div class="hint" style="margin-top:8px">تانل‌هایی که انتخاب نشوند یا در بکاپ نیستند دست نمی‌خورند. قبل از بازیابی، از وضعیت فعلی خودکار بکاپ گرفته می‌شود؛ ')+
+    '<div class="hint" style="margin-top:8px">'+({
+      fa:'قبل از بازیابی، از تانل‌های انتخاب‌شده بکاپ گرفته می‌شود. فایل‌های خراب در پوشه recovery می‌مانند. ',
+      en:'Only selected tunnels are backed up before restore. Damaged files are kept under recovery. ',
+      zh:'恢复前只备份选中的隧道。损坏的文件保存在 recovery 目录中。',
+      ru:'Перед восстановлением сохраняются только выбранные туннели. Повреждённые файлы остаются в каталоге recovery. '
+    })[LANG]+
     _L('اگر تانلی با تانل دیگری روی این سرور تداخل پورت/لینک داشته باشد، بازیابی همان تانل لغو و نسخه قبلی‌اش برگردانده می‌شود.</div>')+
     '<div class="ferr hidden" id="rErr" style="display:block;margin-top:8px"></div><pre class="out hidden" id="rLog" style="margin-top:10px"></pre>';
-  let done=false;
+  let done=false,confirmed='',saving=false;
   const ov=modal(_L('بازیابی بکاپ'),html,[{text:_L('بازیابی تانل‌های انتخاب‌شده'),cls:'p',fn:btn=>{
     const only=$$('.rsel').filter(x=>x.checked&&!x.disabled).map(x=>x.value);
     if(!only.length){toast(_L('هیچ تانلی انتخاب نشده'),'err');return}
     const repl=ts.filter(t=>only.includes(t.name)&&t.status==='replace').map(t=>t.name);
-    const go2=()=>busy(btn,async()=>{const er=$('#rErr');er.classList.add('hidden');
-      let r;try{r=await api('backup_restore_saved',{name,only})}catch(e){er.textContent=e.message;er.classList.remove('hidden');throw e}
+    if(saving||done)return;
+    const selection=JSON.stringify(only);
+    const go2=()=>busy(btn,async()=>{saving=true;const er=$('#rErr');er.classList.add('hidden');
+      let r;try{r=await api('backup_restore_saved',{name,only,preview:info.preview})}catch(e){saving=false;confirmed='';er.textContent=e.message;er.classList.remove('hidden');throw e}
       const o=$('#rLog');o.classList.remove('hidden');o.textContent=r.log.join('\n');btn.remove();done=true;
       $$('.rsel').forEach(x=>x.disabled=true);
       toast(r.failed&&r.failed.length?(_L('بازیابی انجام شد؛ ')+r.failed.length+_L(' تانل ناموفق')):_L('بازیابی انجام شد (')+r.restored.length+_L(' تانل)'),r.failed&&r.failed.length?'err':'ok')});
-    if(repl.length&&!btn.dataset.ok){btn.dataset.ok='1';btn.textContent=_L('تایید: ')+repl.length+_L(' تانل فعلی جایگزین شود');toast(_L('تانل‌های ')+repl.join(_L('، '))+_L(' روی همین نام‌ها جایگزین می‌شوند؛ برای ادامه دوباره بزنید'),'err');return}
+    if(repl.length&&confirmed!==selection){confirmed=selection;btn.textContent=_L('تایید: ')+repl.length+_L(' تانل فعلی جایگزین شود');toast(_L('تانل‌های ')+repl.join(_L('، '))+_L(' روی همین نام‌ها جایگزین می‌شوند؛ برای ادامه دوباره بزنید'),'err');return}
     go2()}},{text:_L('بستن'),fn:()=>{closeModal();if(S.tab==='backup')renderBackup();if(done)loadTunnels&&S.tab==='tunnels'&&loadTunnels()}}]);
-  const sync=()=>{const n=$$('.rsel',ov).filter(x=>x.checked&&!x.disabled).length,b=$('.mf .btn.p',ov);if(b){b.disabled=!n;b.style.opacity=n?'':'.5'}};
+  const sync=()=>{confirmed='';const n=$$('.rsel',ov).filter(x=>x.checked&&!x.disabled).length,b=$('.mf .btn.p',ov);if(b&&!saving){b.textContent=_L('بازیابی تانل‌های انتخاب‌شده');b.disabled=!n;b.style.opacity=n?'':'.5'}};
   $$('.rsel',ov).forEach(x=>x.onchange=sync);sync();
   if($('#rAll',ov)){$('#rAll',ov).onclick=()=>{$$('.rsel',ov).forEach(x=>{if(!x.disabled)x.checked=true});sync()};
     $('#rNone',ov).onclick=()=>{$$('.rsel',ov).forEach(x=>x.checked=false);sync()}}
@@ -10223,7 +11799,7 @@ async function renderOpt(){
   box.innerHTML=_L('<dl class="kv"><dt>وضعیت</dt><dd style="color:')+(o.applied?'var(--ok)':'var(--mut)')+'">'+(o.applied?ic('check','sm')+_L(' اعمال شده'):_L('اعمال نشده'))+'</dd>'+
     _L('<dt>کنترل ازدحام</dt><dd class="ltr">')+esc(o.congestion||'-')+' · '+esc(o.qdisc||'-')+'</dd></dl>'+
     _L('<div class="hint" style="margin-bottom:10px">BBR + fq، بافرهای بزرگ‌تر TCP/UDP، صف اتصال بیشتر، حد فایل‌های باز بالا و فعال کردن ip_forward. برای سرورهای تانل با کاربر زیاد پیشنهاد می‌شود. روی هر دو سرور اعمال کنید.</div>')+
-    '<div class="inline" style="gap:8px;flex-wrap:wrap"><button class="btn p" id="optOn">'+(o.applied?_L('اعمال دوباره'):_L('اعمال بهینه‌سازی'))+'</button>'+(o.applied?_L('<button class="btn d" id="optOff">برگرداندن</button>'):'')+'</div><pre class="out hidden" id="optLog" style="margin-top:10px"></pre>';
+    '<div class="inline" style="gap:8px;flex-wrap:wrap"><button class="btn p" id="optOn">'+(o.applied?_L('اعمال دوباره'):_L('اعمال بهینه‌سازی'))+'</button>'+(o.configured?_L('<button class="btn d" id="optOff">برگرداندن</button>'):'')+'</div><pre class="out hidden" id="optLog" style="margin-top:10px"></pre>';
   const show=d=>{const l=$('#optLog');l.classList.remove('hidden');l.textContent=d.log.join('\n')};
   $('#optOn').onclick=e=>busy(e.currentTarget,async()=>{const d=await api('optimize');show(d);toast(_L('بهینه‌سازی اعمال شد'),'ok');setTimeout(renderOpt,800)});
   if($('#optOff'))$('#optOff').onclick=e=>busy(e.currentTarget,async()=>{const d=await api('optimize',{off:true});show(d);setTimeout(renderOpt,800)});
@@ -10390,6 +11966,9 @@ async function renderSettings(){
   const el=$('#tab-settings');let c;
   try{c=await api('settings_get')}catch(e){toast(e.message,'err');return}
   el.innerHTML=_L('<div class="form"><h2>تنظیمات پنل</h2>')+
+   (c.last_update==='rolled_back'?'<div class="hint">'+_L('به‌روزرسانی ناموفق بود. نسخهٔ قبلی بازگردانده شد.')+'</div>':
+    c.last_update==='failed'?'<div class="hint">'+_L('بازیابی نسخهٔ قبلی نیاز به بررسی دارد.')+'</div>':
+    c.last_update==='pending'?'<div class="hint">'+_L('در انتظار تأیید راه‌اندازی پنل')+'</div>':'')+
    _L('<h3>تغییر نام کاربری و رمز</h3><form class="card" id="credF">')+
    _L('<label class="f"><span>رمز فعلی</span><input class="ltr" type="password" name="current" autocomplete="current-password"></label>')+
    _L('<div class="row"><label class="f"><span>نام کاربری جدید</span><input class="ltr" name="user" value="')+esc(c.user)+'" autocomplete="username"></label>'+
@@ -10419,7 +11998,7 @@ async function renderSettings(){
    '<div id="updRes" style="margin-top:10px"></div>'+
    _L('<p class="hint" style="margin-top:8px">سرورهای ایران به گیت‌هاب دسترسی ندارند: فایل netifay.py را از گیت‌هاب (یا فایل zip) بگیرید و با «آپلود دستی» نصب کنید.</p>')+'</div></div>';
   const updDone=d=>{$('#updRes').innerHTML='<div class="hint">'+_L('در حال نصب نسخه ')+'<b class="ltr">'+esc(d.to)+'</b>'+_L('؛ پنل ری‌استارت می‌شود...')+'</div>';
-    let n=0;const t=setInterval(async()=>{n++;try{const r=await fetch(location.href,{cache:'no-store'});if(r.ok){clearInterval(t);location.reload()}}catch(e){}if(n>40){clearInterval(t);location.reload()}},1500)};
+    let n=0;const t=setInterval(async()=>{n++;if(n<4)return;try{const r=await fetch(location.href,{cache:'no-store'});if(r.ok){clearInterval(t);location.reload()}}catch(e){}if(n>40){clearInterval(t);location.reload()}},1500)};
   $('#updCheck').onclick=e=>busy(e.currentTarget,async()=>{const d=await api('update_check');S.upd=d;S.updAt=Date.now();
     $('#updRes').innerHTML=d.newer?'<div class="card" style="margin:0">'+_L('نسخه جدید موجود است: ')+'<b class="ltr">'+esc(d.latest)+'</b> '+_L('(فعلی: ')+'<span class="ltr">'+esc(d.current)+'</span>)<br><br><button class="btn p" id="updGo">'+ic('download')+_L('به‌روزرسانی')+'</button></div>'
       :'<div class="hint">'+ic('check')+' '+_L('پنل به‌روز است')+' (<span class="ltr">'+esc(d.current)+'</span>)</div>';
@@ -10487,7 +12066,7 @@ function renderPanelCert(c){
   if($('#pcCancel'))$('#pcCancel').onclick=()=>{f.classList.add('hidden');$('#pcEdit').disabled=false};
   if($('#pcDeps'))$('#pcDeps').onclick=e=>busy(e.currentTarget,async()=>{await api('ssl_deps_install');toast(_L('پیش‌نیازها نصب شد'),'ok');renderSettings()});
   if($('#pcOff'))$('#pcOff').onclick=()=>modal(_L('حذف گواهی دامنه'),'<p>'+_L('پنل به گواهی خودامضا برمی‌گردد و ری‌استارت می‌شود؛ بعد از آن با IP سرور باز کنید.')+'</p><label class="sw"><span>'+_L('گواهی Let\'s Encrypt هم پاک شود')+'</span><input type="checkbox" id="pcDel"></label>',
-    [{text:_L('حذف'),cls:'d',fn:btn=>busy(btn,async()=>{const d=await api('panel_cert_off',{delete_cert:$('#pcDel').checked});closeModal();
+    [{text:_L('حذف'),cls:'d',fn:btn=>busy(btn,async()=>{const d=await api('panel_cert_off',{delete_cert:$('#pcDel').checked});closeModal();if(d.warning)alert(d.warning);
       const ip=c.ip||location.hostname,url=(d.https?'https:':'http:')+'//'+ip+':'+d.port+'/'+(d.base?d.base+'/':'');toast(_L('در حال انتقال به ')+url,'ok');setTimeout(()=>location.href=url,3500)})},{text:_L('انصراف'),fn:closeModal}]);
   f.onsubmit=ev=>{ev.preventDefault();const domain=f.domain.value.trim().toLowerCase();
     if(!domain){toast(_L('دامنه را وارد کنید'),'err');return}
@@ -10500,7 +12079,7 @@ function renderPanelCert(c){
 }
 
 /* ---------------- boot ---------------- */
-(async()=>{try{const d=await api('list');S.tunnels=d.tunnels;S.sys=d.system;showApp()}catch(e){showLogin()}})();
+(async()=>{try{const d=await api('list');S.tunnels=d.tunnels;S.sys=d.system;showApp(true)}catch(e){showLogin()}})();
 </script>
 </body>
 </html>
@@ -10525,8 +12104,14 @@ def migrate_xray_reverse():
             if '"portals"' not in old and '"bridges"' not in old:
                 continue
             t = load_tunnel(n)
-            write_file(path, gen_engine_config(t), 0o600)
-            run(["systemctl", "restart", svc(n)], timeout=30)
+            replacement = gen_engine_config(t)
+            with LOCK, tunnel_change(n, "xray") as (_, _, state):
+                if not state:
+                    raise ApiError("وضعیت سرویس Xray مشخص نیست")
+                write_file(path + ".bak", old, 0o600)
+                write_file(path, replacement, 0o600)
+                if state["active"]:
+                    _start_service(svc(n), "restart")
             sys.stderr.write("migrated Xray Reverse tunnel %s to VLESS reverse\n" % n)
         except Exception as e:
             sys.stderr.write("xray migration of %s failed: %s\n" % (n, e))
@@ -10552,7 +12137,10 @@ def main():
     if args and args[0] in ("--version", "-v"):
         print("NETIFAY %s" % VERSION)
         return
-    load_conf()
+    try:
+        load_conf()
+    except ApiError as exc:
+        sys.exit(str(exc))
     if args and args[0] == "--setup":
         # values come from env so the password never shows in `ps`
         user = os.environ.get("RP_USER", "admin")
@@ -10619,6 +12207,11 @@ def main():
         sys.exit(1)
     port = int(CONF.get("port", 8800))
     host = CONF.get("listen", "0.0.0.0")
+    try:
+        _recover_move()
+    except Exception as exc:
+        print("Port recovery incomplete, affected tunnels locked:", exc, file=sys.stderr)
+    _upgrade_resets()
     threading.Thread(target=cpu_sampler, daemon=True).start()
     threading.Thread(target=guard_loop, daemon=True).start()
     threading.Thread(target=traffic_loop, daemon=True).start()
@@ -10652,9 +12245,13 @@ def main():
             srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
     print("NETIFAY panel %s listening on %s:%d%s/" % (VERSION, host, port, base_path()))
     sys.stdout.flush()
+    _update_ready(os.path.realpath(__file__))
     srv.serve_forever()
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--finish-update"] and __file__.endswith(".py.bak"):
+        _finish_update(os.path.realpath(__file__)[:-4])
+    else:
+        main()
 
