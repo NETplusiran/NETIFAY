@@ -14,6 +14,41 @@ import netifay as n
 
 
 class Reliability(unittest.TestCase):
+    def test_stop_with_unavailable_cron(self):
+        self.create()
+        view = dict(n.a_get(dict(name=self.name)),op='stop')
+        with patch.object(n,'load_tunnel',return_value=dict(view,mode='gre')), \
+                patch.object(n,'cron_lines',side_effect=n.ApiError('read failed')):
+            self.assertTrue(n.ACTIONS['action'](view)['warning'])
+            self.assertEqual(self.units[self.unit][1],'inactive')
+            self.reject=lambda c:c[1]=='stop'
+            self.assertRaises(n.ApiError,n.ACTIONS['action'],view)
+
+    def test_upgrade_trailing_spaces(self):
+        self.create()
+        for ipt in (True,False):
+            self.jobs.append(n._watch_job(self.name,ipt,True)+'  \t')
+            n._upgrade_watchers([self.name])
+            self.assertEqual(self.jobs[-1],n._watch_job(self.name,ipt))
+
+    def test_custom_watcher_survives_edit(self):
+        self.create()
+        for ipt in (True,False):
+            custom='15 * * * * /custom # '+n._watch_job(self.name,ipt).split('# ')[-1]
+            self.jobs.append(custom)
+            for _ in range(2):
+                if ipt:
+                    n.ipt_watch_set(self.name,True)
+                else:
+                    n.watcher_add(self.name)
+            self.assertEqual(self.jobs.count(n._watch_job(self.name,ipt)),1)
+            self.assertIn(custom,self.jobs)
+            if ipt:
+                n.ipt_watch_set(self.name,False)
+            else:
+                n.watcher_remove(self.name)
+            self.assertIn(custom,self.jobs)
+
     def test_watch_jobs_honor_stop_and_lock(self):
         self.create()
         marker = self.root/'called'

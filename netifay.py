@@ -42,7 +42,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.0.15"
+VERSION = "3.0.16"
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
 PANEL_CONF = os.environ.get("RATHOLE_PANEL_CONF", "/etc/netifay/config.json")
@@ -1083,7 +1083,7 @@ def _upgrade_watchers(names):
             replacements[_watch_job(name, ipt, True)] = _watch_job(name, ipt)
     if replacements:
         before = cron_lines()
-        after = [replacements.get(line, line) for line in before]
+        after = [replacements.get(line.rstrip(), line) for line in before]
         if after != before:
             cron_set(after)
 
@@ -1108,15 +1108,19 @@ def _watch_stop_lock(name):
         yield
 
 
+def _without_watcher(lines, name, ipt=False):
+    owned = {_watch_job(name, ipt, legacy) for legacy in (False, True)}
+    return [line for line in lines if line.rstrip() not in owned]
+
+
 def watcher_add(name):
-    tag = "# gre-rathole-%s" % name
-    lines = cron_remove_tag(cron_lines(), tag)
+    lines = _without_watcher(cron_lines(), name)
     lines.append(_watch_job(name))
     cron_set(lines)
 
 
 def watcher_remove(name):
-    cron_set(cron_remove_tag(cron_lines(), "# gre-rathole-%s" % name))
+    cron_set(_without_watcher(cron_lines(), name))
 
 
 def restart_cron_get(name, lines=None):
@@ -2803,14 +2807,19 @@ def a_action(p):
         if op != "stop":
             _start_service(svc(name), op)
             return {}
-        _upgrade_reset(name)
-        if t.get("mode") == "gre" or t.get("engine") == "iptables":
-            _upgrade_watchers([name])
+        warning = ""
+        try:
+            _upgrade_reset(name)
+            if t.get("mode") == "gre" or t.get("engine") == "iptables":
+                _upgrade_watchers([name])
+        except (ApiError, OSError) as exc:
+            print("Stop: schedule migration failed:", name, exc, file=sys.stderr)
+            warning = "سرویس متوقف شد. بررسی زمان‌بندی ناموفق بود. فرمان‌های قدیمی ممکن است همچنان اجرا شوند."
         with _watch_stop_lock(name):
             rc, out = run(["systemctl", op, svc(name)], timeout=40)
     if rc != 0:
         raise ApiError(out.strip() or "خطا در systemctl")
-    return {}
+    return {"warning": warning} if warning else {}
 
 
 def _capture_files(paths):
@@ -4772,8 +4781,7 @@ def write_gen(t):
 
 
 def ipt_watch_set(name, on):
-    tag = "# rp-ipt-%s" % name
-    lines = cron_remove_tag(cron_lines(), tag)
+    lines = _without_watcher(cron_lines(), name, True)
     if on:
         lines.append(_watch_job(name, True))
     cron_set(lines)
@@ -5528,8 +5536,9 @@ def _remove_tunnel(name):
             raise ApiError("توقف سرویس بدون فایل واحد قابل تایید نیست: " + unit)
     if eng == "iptables":
         checked(["/bin/bash", p_cfg(name, eng), "stop"])
-    for tag in ("#" + unit, "# gre-rathole-" + name, "# rp-ipt-" + name):
-        lines = cron_remove_tag(lines, tag)
+    lines = cron_remove_tag(lines, "#" + unit)
+    for ipt in (False, True):
+        lines = _without_watcher(lines, name, ipt)
     cron_set(lines)
     for f in files:
         try:
@@ -11077,7 +11086,7 @@ $('#tab-tunnels').addEventListener('click',async e=>{
   if(a==='edit'){S.form=JSON.parse(JSON.stringify(t));go('form');return}
   if(a==='clone'){S.form=Object.assign(JSON.parse(JSON.stringify(t)),{clone_of:t.name,name:''});go('form');return}
   if(['restart','start','stop'].includes(a)){
-    await busy(b,async()=>{await api('action',{name,op:a,revision:t.revision});toast(_L('انجام شد'),'ok');await loadTunnels(true)});return}
+    await busy(b,async()=>{const r=await api('action',{name,op:a,revision:t.revision});toast(r.warning||_L('انجام شد'),r.warning?'err':'ok');await loadTunnels(true)});return}
   if(a==='ping'){await busy(b,async()=>{const d=await api('ping',{name});
     modal(_L('پینگ داخل لینک ')+({sit:'6to4',awg:'AmneziaWG'}[t.link||'gre']||(t.link||'gre').toUpperCase())+' → '+d.peer,'<div class="hint '+(d.ok?'ok':'err')+'" style="margin-bottom:8px">'+(d.ok?ic('check')+_L(' لینک شبکه برقرار است'):ic('x')+_L(' پاسخی نیامد (لینک، فایروال یا مسدود بودن پروتکل GRE=47 / IPIP=4 / 6to4=41 را چک کنید)'))+'</div><pre class="out">'+esc(d.text)+'</pre>')});return}
   if(a==='logs'){showLogs(name,'service');return}
