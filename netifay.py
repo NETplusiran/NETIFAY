@@ -32,6 +32,7 @@ import difflib
 import stat
 import tempfile
 from contextlib import contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import tarfile
 import glob
 import zlib
@@ -42,7 +43,8 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.0.20"
+VERSION = "3.0.21"
+START_CHECK_DELAY = 2
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
 PANEL_CONF = os.environ.get("RATHOLE_PANEL_CONF", "/etc/netifay/config.json")
@@ -1061,7 +1063,7 @@ def cron_lines():
 
 
 def cron_remove_tag(lines, tag_suffix):
-    return [l for l in lines if not l.rstrip().endswith(tag_suffix)]
+    return [l for l in lines if l.lstrip().startswith("#") or not l.rstrip().endswith(tag_suffix)]
 
 
 def _watch_job(name, ipt=False, legacy=False):
@@ -1136,14 +1138,25 @@ def restart_cron_get(name, lines=None):
 
 
 def _reset_script(unit, *, legacy=False):
-    op = "restart" if legacy else "try-restart"
-    return "#! /bin/bash\nsystemctl daemon-reload\nsystemctl %s %s\n" % (op, unit)
+    if legacy:
+        return "#! /bin/bash\nsystemctl daemon-reload\nsystemctl restart %s\n" % unit
+    return ("#! /bin/bash\n"
+            "systemctl daemon-reload || exit $?\n"
+            "state=$(systemctl is-active {0}) || {{\n"
+            "  rc=$?\n"
+            '  if [ "$rc" = 3 ] && [ "$state" = inactive ]; then exit 0; fi\n'
+            '  exit "$rc"\n'
+            "}}\n"
+            "systemctl try-restart {0} || exit $?\n"
+            "sleep {1}\n"
+            "systemctl is-active --quiet {0}\n").format(unit, START_CHECK_DELAY)
 
 
 def _upgrade_reset(name):
     path = p_reset(name)
     unit = svc(name)
-    if not os.path.islink(path) and read_file(path) == _reset_script(unit, legacy=True):
+    old = _reset_script(unit, legacy=True)
+    if not os.path.islink(path) and read_file(path) in (old, old.replace("systemctl restart ", "systemctl try-restart ")):
         write_file(path, _reset_script(unit), 0o755)
 
 
@@ -2864,7 +2877,15 @@ def _restore_files(name, eng, files):
 
 def _start_service(unit, op="start"):
     checked(["systemctl", op, unit], 60)
-    checked(["systemctl", "is-active", "--quiet", unit])
+    _verify_start(unit)
+
+
+def _verify_start(unit):
+    probe = ["systemctl", "is-active", "--quiet", unit]
+    checked(probe)
+    if unit != PANEL_UNIT:
+        time.sleep(START_CHECK_DELAY)
+        checked(probe)
 
 
 def _apply_state(unit, state=None):
@@ -3496,25 +3517,34 @@ def _save_raw(p):
     return {"warning": "نسخهٔ دوم آمادهٔ بررسی در ویرایش مستقیم است" if more else ""}
 
 
+def _restart_active(item):
+    name, unit = item
+    prefix = name + ": "
+    if unit is None:
+        return prefix + "recovery pending"
+    status, state = run(["systemctl", "is-active", unit])
+    state = state.strip()
+    if status == 3 and state in ("inactive", "activating", "deactivating", "maintenance"):
+        return prefix + "skipped (" + state + ")"
+    if status or state != "active":
+        return prefix + "status check failed (%d): %s" % (status, state or "unknown")
+    rc, out = run(["systemctl", "try-restart", unit], timeout=40)
+    if rc:
+        return prefix + "systemctl try-restart failed (%d) %s" % (rc, out.strip())
+    try:
+        _verify_start(unit)
+    except ApiError as exc:
+        return prefix + "restart failed: " + str(exc)
+    return prefix + "OK"
+
+
 def a_restart_all(p):
-    res = []
+    # Resolve units under the panel lock. Workers only call systemctl.
     with LOCK:
         pending = _pending_move()
-        for n in list_names():
-            if n in pending or "*" in pending:
-                res.append(n + ": recovery pending")
-                continue
-            unit = svc(n)
-            status, state = run(["systemctl", "is-active", unit])
-            if status or state.strip() != "active":
-                res.append(n + ": skipped (" + (state.strip() or "unknown") + ")")
-                continue
-            rc, out = run(["systemctl", "try-restart", unit], timeout=40)
-            if not rc:
-                rc, out = run(["systemctl", "is-active", "--quiet", svc(n)])
-            res.append("%s: %s" % (n, "OK" if rc == 0 else
-                                     "systemctl try-restart failed (%d) %s" % (rc, out.strip())))
-    return {"log": res}
+        jobs = [(n, None if n in pending or "*" in pending else svc(n)) for n in list_names()]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return {"log": list(pool.map(_restart_active, jobs))}
 
 
 def a_core_info(p):
