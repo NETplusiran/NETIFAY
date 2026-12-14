@@ -44,6 +44,19 @@ class Forms(unittest.TestCase):
                         return {tunnels:[],system:S.sys}
                       }
                     }""")
+                    for width in (320,360,375,390,412,768,1366):
+                        page.set_viewport_size(dict(width=width,height=845))
+                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"),width,(lang,width))
+                        if width <= 720:
+                            menu = page.locator('#menuBtn')
+                            rect = menu.bounding_box()
+                            self.assertGreaterEqual(rect['x'],0)
+                            self.assertLessEqual(rect['x']+rect['width'],width)
+                            menu.click()
+                            self.assertTrue(page.locator('#nav').is_visible())
+                            menu.click()
+                            self.assertFalse(page.locator('#nav').is_visible())
+                    page.set_viewport_size(dict(width=390,height=845))
                     self.check_form(page)
             browser.close()
             self.assertEqual(errors, [])

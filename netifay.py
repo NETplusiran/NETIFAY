@@ -42,7 +42,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.0.16"
+VERSION = "3.0.17"
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
 PANEL_CONF = os.environ.get("RATHOLE_PANEL_CONF", "/etc/netifay/config.json")
@@ -10461,7 +10461,7 @@ nav button{display:inline-flex;align-items:center;gap:6px}
   .navBack{position:fixed;inset:0;z-index:15;background:rgba(0,0,0,.35)}
   header.menu-open~.navBack{display:block}
 }
-@media(max-width:380px){.htitle{font-size:14px}.hbar .btn.sm{padding:5px 7px}}
+
 body{transition:background .25s,color .25s}
 .guide summary .ic{color:var(--acc)}
 .guide summary .chev{margin-inline-start:auto;color:var(--mut);transition:transform .2s}
@@ -10609,6 +10609,27 @@ input.mustchange{border-color:var(--warn);background:rgba(245,158,11,.06)}
 .audit-item{display:flex;gap:8px;align-items:flex-start;padding:8px 0;border-bottom:1px solid var(--line)}
 .audit-item:last-child{border-bottom:0}
 .warnbox{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35);color:var(--warn-t);border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
+@media(max-width:720px){
+  .hbar{padding:8px 10px;gap:8px!important}
+  .hbar .btn.sm{flex:none;width:40px;height:40px;padding:0;justify-content:center}
+  .hbar .curTab{display:none}
+  .hbar .htitle{font-size:14px}
+  .hbar .logo{width:32px;height:32px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stats .stat{min-width:0;overflow-wrap:anywhere;padding:10px}
+  .stats .stat:nth-child(3){grid-row:span 3}
+  .netbox .netrow{flex-wrap:wrap;gap:2px 6px}
+}
+@media(max-width:365px){
+  .hbar .hname{display:none}
+  .stats{gap:8px}
+  .stats .stat{padding:8px}
+}
+@media(max-width:305px){
+  .hbar{flex-wrap:wrap}
+  .stats{grid-template-columns:minmax(0,1fr)}
+  .stats .stat:nth-child(3){grid-row:auto}
+}
 </style>
 </head>
 <body>
