@@ -43,7 +43,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.2.1"
+VERSION = "3.2.2"
 START_CHECK_DELAY = 2
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
@@ -5317,36 +5317,25 @@ def core_asset(eng):
 
 
 def fetch_core(eng):
-    """Download a mirrored core. WSTunnel also has a pinned upstream fallback."""
+    """Download only from the configured repository’s cores release."""
     url = "https://github.com/%s/releases/download/%s/%s" % (core_repo(), CORES_TAG, core_asset(eng))
     if eng == "wstunnel":
         arch = core_arch()
         if arch not in WS_SHA256:
             raise ApiError("WSTunnel: معماری پشتیبانی نمی‌شود")
-        urls = [
-            url,
-            "https://github.com/erebe/wstunnel/releases/download/v11.1.0/wstunnel_11.1.0_linux_%s.tar.gz" % arch,
-        ]
-    else:
-        urls = [url]
     fd, tmp = tempfile.mkstemp()
     os.close(fd)
     try:
-        for url in urls:
-            limit = 45 if len(urls) > 1 and url == urls[0] else 240
-            rc, out = run(["curl", "-fsSL", "--retry", "0" if limit == 45 else "2", "--connect-timeout", "15",
-                           "--max-time", str(limit), "-o", tmp, url], timeout=limit + 20)
-            if rc != 0 or os.path.getsize(tmp) < 1024:
-                continue
-            with open(tmp, "rb") as f:
-                data = f.read()
-            if eng == "wstunnel" and hashlib.sha256(data).hexdigest() != WS_SHA256[arch]:
-                raise ApiError("WSTunnel: SHA-256 فایل دانلودشده با نسخه رسمی مطابقت ندارد")
-            return data, url
-        if eng == "wstunnel":
-            raise ApiError("دانلود WSTunnel از گیت‌هاب انجام نشد. فایل رسمی را دستی آپلود کنید.")
-        raise ApiError("دانلود از مخزن NETIFAY ناموفق بود (%s). اتصال سرور به github.com را چک کنید یا فایل را دستی آپلود کنید. %s"
-                       % (url, out.strip()[:160]))
+        rc, out = run(["curl", "-fsSL", "--retry", "2", "--connect-timeout", "15",
+                       "--max-time", "240", "-o", tmp, url], timeout=260)
+        if rc != 0 or os.path.getsize(tmp) < 1024:
+            raise ApiError("دانلود از مخزن NETIFAY ناموفق بود (%s). اتصال سرور به github.com را چک کنید یا فایل را دستی آپلود کنید. %s"
+                           % (url, out.strip()[:160]))
+        with open(tmp, "rb") as f:
+            data = f.read()
+        if eng == "wstunnel" and hashlib.sha256(data).hexdigest() != WS_SHA256[arch]:
+            raise ApiError("WSTunnel: SHA-256 فایل دانلودشده با نسخه رسمی مطابقت ندارد")
+        return data, url
     finally:
         try:
             os.remove(tmp)
