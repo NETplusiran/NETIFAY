@@ -31,7 +31,7 @@ import signal
 import difflib
 import stat
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import tarfile
 import glob
@@ -43,7 +43,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.0.21"
+VERSION = "3.1.1"
 START_CHECK_DELAY = 2
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
@@ -1436,13 +1436,11 @@ def cpu_sampler():
 
 # ---------------------------------------------------------------- server traffic history
 # Bytes are read from the kernel counters of the main (default-route) interface - the same
-# numbers the datacenter bills - and stored in 30-minute UTC slots. 30 minutes divides every
-# common UTC offset (Tehran +3:30, India +5:30), so day / week / month totals in the viewer's
-# own time zone come out exact. Counters that restart (reboot, interface reset) are handled,
-# and a gap while the panel was stopped is spread over the time it covers instead of being
+# numbers the datacenter bills - and stored in quarter-hour UTC slots.
+# Older half-hour records retain their original timestamps. Gaps are spread instead of being
 # dumped into one moment.
 TRAFFIC_FILE = os.path.join(os.path.dirname(PANEL_CONF) or "/etc/netifay", "traffic.json")
-TRAFFIC_SLOT = 1800
+TRAFFIC_SLOT = 900
 TRAFFIC_KEEP = 66 * 86400          # this month and the previous one, in any calendar
 TRAFFIC_TICK = 10
 TRAFFIC_SAVE = 60
@@ -1748,12 +1746,19 @@ def _j2g(jy, jm, jd):
     return gy, gm + 1, gd
 
 
-def traffic_report(now=None, tz=0, cal="gregorian"):
-    """Totals for today / yesterday / last 7 days / this and last month, plus chart series,
-    all on the viewer's own midnight (tz = minutes east of UTC, rounded to the 30-minute slots)."""
+def traffic_report(now=None, tz=0, cal="gregorian", midnights=None):
+    """Use browser-local midnight offsets for each date, including DST changes."""
     now = time.time() if now is None else now
-    tz = max(-840, min(840, int(round(int(tz) / 30.0)) * 30))
+    tz = max(-840, min(840, int(tz)))
     off = tz * 60
+    offsets = midnights if isinstance(midnights, dict) else {}
+
+    def boundary(date):
+        minutes = offsets.get(date.isoformat(), tz)
+        if type(minutes) is not int or not -840 <= minutes <= 840:
+            minutes = tz
+        return (date - datetime.date(1970, 1, 1)).days * 86400 - minutes * 60
+
     with TRAFFIC_LOCK:
         slots = [(int(k), v[0], v[1]) for k, v in TRAFFIC["slots"].items()]
         since, total, iface, t = TRAFFIC["since"], list(TRAFFIC["total"]), TRAFFIC["iface"], TRAFFIC["t"]
@@ -1767,8 +1772,9 @@ def traffic_report(now=None, tz=0, cal="gregorian"):
         return {"rx": rx, "tx": tx}
 
     local = now + off
-    day0 = int(local // 86400) * 86400 - off           # today's midnight, as UTC epoch
     ld = datetime.datetime.fromtimestamp(local, datetime.timezone.utc)
+    dates = [boundary(ld.date() - datetime.timedelta(days=i)) for i in range(31)]
+    day0 = dates[0]
     if cal == "jalali":
         jy, jm, _ = _g2j(ld.year, ld.month, ld.day)
         pjy, pjm = (jy, jm - 1) if jm > 1 else (jy - 1, 12)
@@ -1781,14 +1787,14 @@ def traffic_report(now=None, tz=0, cal="gregorian"):
         months = ({"y": ld.year, "m": ld.month}, {"y": prev_m[0], "m": prev_m[1]})
 
     def epoch(g):
-        return int((datetime.datetime(g[0], g[1], g[2]) - datetime.datetime(1970, 1, 1)).total_seconds()) - off
+        return boundary(datetime.date(*g))
 
     m0, pm0 = epoch(cur_m), epoch(prev_m)
     end = now + TRAFFIC_SLOT
     days = []
     for i in range(29, -1, -1):
-        a = day0 - i * 86400
-        d = tot(a, a + 86400)
+        a = dates[i]
+        d = tot(a, dates[i-1] if i else end)
         d["t"] = a
         days.append(d)
     hours = []
@@ -1799,7 +1805,7 @@ def traffic_report(now=None, tz=0, cal="gregorian"):
         h["t"] = a
         hours.append(h)
     out = {
-        "today": tot(day0, end), "yesterday": tot(day0 - 86400, day0), "week": tot(day0 - 6 * 86400, end),
+        "today": tot(day0, end), "yesterday": tot(dates[1], day0), "week": tot(dates[6], end),
         "month": tot(m0, end), "prev_month": tot(pm0, m0), "total": {"rx": total[0], "tx": total[1]},
         "month_of": months[0], "prev_month_of": months[1], "month_start": m0, "prev_month_start": pm0,
         "days": days, "hours": hours, "since": since, "iface": iface, "tz": tz, "cal": cal, "day_start": day0,
@@ -1818,7 +1824,7 @@ def a_traffic(p):
         tz = int(p.get("tz") or 0)
     except (TypeError, ValueError):
         tz = 0
-    report = traffic_report(tz=tz, cal="jalali" if p.get("cal") == "jalali" else "gregorian")
+    report = traffic_report(tz=tz, midnights=p.get("midnights"), cal="jalali" if p.get("cal") == "jalali" else "gregorian")
     if not report["updated"] and not any(report["total"].values()):
         return {"ready": False, "waiting_sample": True}
     return dict(report, ready=True, unsaved=TRAFFIC_DIRTY.is_set())
@@ -2888,11 +2894,15 @@ def _verify_start(unit):
         checked(probe)
 
 
-def _apply_state(unit, state=None):
+def _apply_state(unit, state=None, *, defer_probe=False):
     state = state or {"enabled": True, "active": True}
     checked(["systemctl", "enable" if state["enabled"] else "disable", unit])
     if state["active"]:
-        _start_service(unit)
+        if defer_probe:
+            checked(["systemctl", "start", unit], 60)
+            checked(["systemctl", "is-active", "--quiet", unit])
+        else:
+            _start_service(unit)
     else:
         checked(["systemctl", "stop", unit])
 
@@ -3418,6 +3428,8 @@ def a_cron(p):
         _check_revision(p, name, t["engine"])
         if p.get("previous") != restart_cron_get(name):
             raise ApiError("زمان‌بندی تغییر کرده است. صفحه را تازه کنید")
+        if p.get("previous") not in CRON_CHOICES and p.get("replace_custom") is not True:
+            raise ApiError("تغییر زمان‌بندی دستی باید تأیید شود")
         restart_cron_set(name, str(p.get("schedule") or ""))
     return {}
 
@@ -3538,7 +3550,19 @@ def _restart_active(item):
     return prefix + "OK"
 
 
+RESTART_GROUP_LOCK = threading.Lock()
+
+
 def a_restart_all(p):
+    if not RESTART_GROUP_LOCK.acquire(blocking=False):
+        raise ApiError("ری‌استارت گروهی در حال اجراست")
+    try:
+        return _restart_group()
+    finally:
+        RESTART_GROUP_LOCK.release()
+
+
+def _restart_group():
     # Resolve units under the panel lock. Workers only call systemctl.
     with LOCK:
         pending = _pending_move()
@@ -5675,37 +5699,58 @@ def _restore_backup(data, opts):
     log.append("بکاپ خودکار تانل‌های انتخاب‌شده: " + snap)
     if snapshot.get("damaged"):
         log.append("فایل‌های ناقص در پوشه recovery بکاپ نگهداری شدند: " + ", ".join(snapshot["damaged"]))
-    for it in chosen:
-        name, eng = it["name"], it["engine"]
-        try:
-            with tunnel_change(name, eng) as (_, _, prior):
-                state = it.get("state") or prior or {"enabled": True, "active": True}
-                restore_one(name, eng, it, files)
-                if eng in ENGINES and eng != "iptables":
-                    for ext, suffix in (("raw", ".pending"), ("pending", ".pending.next")):
-                        path = p_cfg(name, eng) + suffix
-                        manual = files.get("tunnels/%s.%s" % (name, ext))
-                        if manual:
-                            write_file(path, manual.decode("utf-8"), 0o600)
-                        elif os.path.isfile(path):
-                            os.remove(path)
-                    if "tunnels/%s.pending" % name in files:
-                        log.append(name + " — دو نسخه دستی برای بررسی به ترتیب ذخیره شدند")
-                restored_config = load_tunnel(name)
-                _check_subnet(restored_config)
-                check_conflicts(restored_config)
-                # The previous unit and link have now stopped. No old port is exempt.
-                _check_restore_ports(restored_config, {pr: listening(pr) for pr in ("tcp", "udp")})
-                checked(["systemctl", "daemon-reload"])
-                _apply_state(svc(name, eng), state)
-            restored.append(name)
-            status = "بازیابی و اجرا شد" if state["active"] else "بازیابی شد و خاموش ماند"
-            log.append("%s (%s): %s" % (name, engine_label(eng), status))
-            if plan[name]["custom"]:
-                log.append("%s: نسخه دستی داخل فایل بکاپ در tunnels/%s.raw است. قبل از اعمال در ویرایش مستقیم بررسی کنید." % (name, name))
-        except Exception as exc:
-            failed.append(name)
-            log.append("%s: بازیابی نشد، %s" % (name, exc))
+    # Keep config, cron and port mutations serial. Retain at most eight rollback
+    # snapshots while the services in one batch share a single stability window.
+    for offset in range(0, len(chosen), 8):
+        batch = []
+        for it in chosen[offset:offset+8]:
+            name, eng = it["name"], it["engine"]
+            try:
+                with ExitStack() as change:
+                    _, _, prior = change.enter_context(tunnel_change(name, eng))
+                    state = it.get("state") or prior or {"enabled": True, "active": True}
+                    restore_one(name, eng, it, files)
+                    if eng in ENGINES and eng != "iptables":
+                        for ext, suffix in (("raw", ".pending"), ("pending", ".pending.next")):
+                            path = p_cfg(name, eng) + suffix
+                            manual = files.get("tunnels/%s.%s" % (name, ext))
+                            if manual:
+                                write_file(path, manual.decode("utf-8"), 0o600)
+                            elif os.path.isfile(path):
+                                os.remove(path)
+                        if "tunnels/%s.pending" % name in files:
+                            log.append(name + " — دو نسخه دستی برای بررسی به ترتیب ذخیره شدند")
+                    restored_config = load_tunnel(name)
+                    _check_subnet(restored_config)
+                    check_conflicts(restored_config)
+                    # The previous unit and link have now stopped. No old port is exempt.
+                    _check_restore_ports(restored_config, {pr: listening(pr) for pr in ("tcp", "udp")})
+                    checked(["systemctl", "daemon-reload"])
+                    _apply_state(svc(name, eng), state, defer_probe=True)
+                    deadline = time.monotonic() + START_CHECK_DELAY if state["active"] else None
+                    batch.append((name, eng, deadline, change.pop_all(), None))
+            except Exception as exc:
+                batch.append((name, eng, None, None, str(exc)))
+        for name, eng, deadline, change, error in batch:
+            if change is None:
+                failed.append(name)
+                log.append("%s: بازیابی نشد، %s" % (name, error))
+                continue
+            try:
+                with change:
+                    if deadline is not None:
+                        wait = deadline - time.monotonic()
+                        if wait > 0:
+                            time.sleep(wait)
+                        checked(["systemctl", "is-active", "--quiet", svc(name, eng)])
+                restored.append(name)
+                status = "بازیابی و اجرا شد" if deadline is not None else "بازیابی شد و خاموش ماند"
+                log.append("%s (%s): %s" % (name, engine_label(eng), status))
+                if plan[name]["custom"]:
+                    log.append("%s: نسخه دستی داخل فایل بکاپ در tunnels/%s.raw است. قبل از اعمال در ویرایش مستقیم بررسی کنید." % (name, name))
+            except Exception as exc:
+                failed.append(name)
+                log.append("%s: بازیابی نشد، %s" % (name, exc))
     if not restored:
         log.append("هیچ تانلی بازیابی نشد")
     return {"log": log, "restored": restored, "failed": failed, "snapshot": snap}
@@ -10499,6 +10544,13 @@ body{transition:background .25s,color .25s}
 header{position:sticky;top:0;z-index:20;background:var(--hdr);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
 .hbar{max-width:1100px;margin:auto;display:flex;align-items:center;gap:10px;padding:10px 14px}
 .logo{width:44px;height:44px;object-fit:contain;flex:none;background:transparent}
+.nightMark{position:relative;display:flex;flex:none}
+.nightMark canvas{position:absolute;pointer-events:none;left:50%;top:50%;transform:translate(-50%,-50%);width:146%;height:146%;display:none}
+:root[data-theme=dark] .nightMark canvas{display:block}
+@media(prefers-reduced-motion:reduce){
+  :root[data-theme=dark] .nightMark canvas{display:none}
+  :root[data-theme=dark] .nightMark img{filter:drop-shadow(0 0 4px #038fff)}
+}
 .login .logo{width:54px;height:54px}
 @media(max-width:365px){.login .logo{width:42px;height:42px}.login .card{padding:16px}}
 .htitle{letter-spacing:.5px}
@@ -10691,7 +10743,7 @@ input.mustchange{border-color:var(--warn);background:rgba(245,158,11,.06)}
 <div id="app" class="hidden">
   <header>
     <div class="hbar">
-      <img class="logo" alt="NETIFAY">
+      <span class="nightMark"><img class="logo" alt="NETIFAY"><canvas width="168" height="168" aria-hidden="true"></canvas></span>
       <div class="hname"><div class="htitle">NETIFAY</div><div class="hsub ltr" id="hostName" style="text-align:right"></div></div><span class="curTab" id="curTab"></span>
       <div class="grow"></div>
       <button class="btn sm langBtn"></button>
@@ -10813,10 +10865,11 @@ function modal(title,html,buttons,{autoCloseButton=true}={}){
   ov.addEventListener('click',e=>{if(e.target===ov||e.target.closest('[data-x]'))closeModal()});
   document.body.appendChild(ov);return ov;
 }
-function closeModal(){const o=$('#ov');if(o)o.remove()}
+S.logEpoch=0;
+function closeModal(){S.logEpoch=(S.logEpoch||0)+1;const o=$('#ov');if(o)o.remove()}
 
 /* ---------------- auth ---------------- */
-function showLogin(){$('#app').classList.add('hidden');$('#loginView').classList.remove('hidden');stopTimer();
+function showLogin(){groupEpoch++;groupBusy=false;groupResult='';coreView++;closeModal();$('#app').classList.add('hidden');$('#loginView').classList.remove('hidden');stopTimer();
   $('#loginHttp').classList.toggle('hidden',location.protocol==='https:'||/^(127\.0\.0\.1|localhost)$/.test(location.hostname))}
 function showApp(initial=false){$('#loginView').classList.add('hidden');$('#app').classList.remove('hidden');
   const local=/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
@@ -10858,6 +10911,7 @@ document.addEventListener('click',e=>{
 });
 $('#nav').addEventListener('click',e=>{const t=e.target.closest('button');if(!t)return;if(t.dataset.tab==='form')S.form=null;go(t.dataset.tab)});
 function go(tab,initial=false){
+  S.logEpoch=(S.logEpoch||0)+1;
   if(S.formTimer){clearTimeout(S.formTimer);S.formTimer=null}
   S.tab=tab;
   const nt=tab==='form'?'tunnels':tab;
@@ -10997,9 +11051,18 @@ const TR_LOC={fa:'fa-IR-u-ca-persian',en:'en-GB',zh:'zh-CN',ru:'ru-RU'};
 function fb2(n){n=+n||0;const u=['B','KB','MB','GB','TB','PB'];let i=0;while(n>=1024&&i<5){n/=1024;i++}return (i?n.toFixed(n>=100?1:2):n)+' '+u[i]}
 function fexact(n){return (+n||0).toLocaleString('en-US')+' bytes'}
 function trDate(t,o){try{return new Intl.DateTimeFormat(TR_LOC[LANG]||'en-GB',o).format(new Date(t*1000))}catch(e){return new Date(t*1000).toISOString().slice(0,10)}}
+function trafficClock(){
+  const now=new Date(),midnights={};
+  for(let i=0;i<=66;i++){
+    const d=new Date(now.getFullYear(),now.getMonth(),now.getDate()-i);
+    const key=[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+    midnights[key]=-d.getTimezoneOffset();
+  }
+  return {tz:-now.getTimezoneOffset(),midnights};
+}
 async function loadTraffic(){
   if(!$('#tTraffic'))return;
-  const lg=LANG;try{S.tr=await api('traffic',{tz:-new Date().getTimezoneOffset(),cal:lg==='fa'?'jalali':'gregorian'});S.trLang=lg}catch(e){S.tr={ready:false};S.trLang=lg}
+  const lg=LANG;try{S.tr=await api('traffic',{...trafficClock(),cal:lg==='fa'?'jalali':'gregorian'});S.trLang=lg}catch(e){S.tr={ready:false};S.trLang=lg}
   renderTraffic();
 }
 function renderTraffic(){
@@ -11021,8 +11084,8 @@ function renderTraffic(){
   const warn={fa:'ذخیرهٔ آمار ناموفق بود. فضای دیسک را بررسی کنید. پنل دوباره تلاش می‌کند.',en:'Traffic not saved. Check disk space. Retrying.',zh:'统计保存失败。请检查磁盘空间。正在重试。',ru:'Не удалось сохранить статистику. Проверьте место на диске. Повторяем попытку.'};
   box.innerHTML=(d.unsaved?'<div class="warnbox">'+esc(warn[LANG]||warn.en)+'</div>':'')+'<div class="trhd"><h3>' +_L('ترافیک مصرفی سرور')+'</h3><span class="trmeta">'+
       (d.iface&&d.iface!=='*'?'<span class="ltr">'+esc(d.iface)+'</span> · ':'')+_L('اندازه‌گیری از')+' '+(d.since?esc(trDate(d.since,{year:'numeric',month:'short',day:'numeric'})):'-')+'</span></div>'+
-    '<div class="trgrid">'+cell(_L('امروز'),d.today,d.since>d.day_start?part:'')+cell(_L('دیروز'),d.yesterday,d.since>d.day_start-86400?part:'')+
-      cell(_L('۷ روز اخیر'),d.week,d.since>d.day_start-6*86400?part:'')+
+    '<div class="trgrid">'+cell(_L('امروز'),d.today,d.since>d.day_start?part:'')+cell(_L('دیروز'),d.yesterday,d.since>d.days[28].t?part:'')+
+      cell(_L('۷ روز اخیر'),d.week,d.since>d.days[23].t?part:'')+
       cell(_L('این ماه')+' ('+mName(d.month_start)+')',d.month,d.month_partial?part:'')+
       cell(_L('ماه قبل')+' ('+mName(d.prev_month_start)+')',d.prev_month,d.prev_month_partial?part:'')+
       cell(_L('کل'),d.total)+'</div>'+
@@ -11163,9 +11226,18 @@ $('#tab-tunnels').addEventListener('click',async e=>{
   if(a==='ports'){await busy(b,()=>portTest(name));return}
   if(a==='gre'){await busy(b,async()=>{const d=await api('gre_info',{name});modal(_L('اطلاعات لینک ')+t.dev,'<pre class="out">'+esc(d.text)+'</pre>')});return}
   if(a==='cron'){
+    if(S.sys.cron_error){toast(S.sys.cron_error,'err');return}
     const cur=t.state.restart_cron||'';
-    const ov=modal(_L('ری‌استارت خودکار ')+name,_L('<label class="f"><span>بازه</span><select id="cronSel">')+Object.keys(CRON).map(k=>'<option value="'+k+'"'+(k===cur?' selected':'')+'>'+CRON[k]+'</option>').join('')+_L('</select></label><div class="hint">فقط همین تانل ری‌استارت می‌شود و بقیه تانل‌ها قطع نمی‌شوند.</div>'),
-      [{text:_L('ذخیره'),cls:'p',fn:btn=>busy(btn,async()=>{await api('cron',{name,revision:t.revision,previous:cur,schedule:$('#cronSel').value});closeModal();toast(_L('ذخیره شد'),'ok');loadTunnels(true)})}]);
+    const custom=!Object.prototype.hasOwnProperty.call(CRON,cur);
+    const keep=({fa:'حفظ زمان‌بندی فعلی',en:'Keep current schedule',zh:'保留当前计划',ru:'Сохранить расписание'})[LANG];
+    const ov=modal(_L('ری‌استارت خودکار ')+name,_L('<label class="f"><span>بازه</span><select id="cronSel">')+(custom?'<option selected disabled value="keep">'+esc(keep+' • '+cur)+'</option>':'')+Object.keys(CRON).map(k=>'<option value="'+k+'"'+(k===cur?' selected':'')+'>'+CRON[k]+'</option>').join('')+_L('</select></label><div class="hint">فقط همین تانل ری‌استارت می‌شود و بقیه تانل‌ها قطع نمی‌شوند.</div>'),
+      [{text:_L('ذخیره'),cls:'p',fn:btn=>busy(btn,async()=>{const schedule=$('#cronSel',ov).value;if(schedule==='keep')return;
+        await api('cron',{name,revision:t.revision,previous:cur,schedule,replace_custom:custom});if(ov.isConnected)closeModal();toast(_L('ذخیره شد'),'ok');loadTunnels(true)})}]);
+    if(custom){
+      const save=$('.mf .p',ov),sel=$('#cronSel',ov);
+      save.disabled=true;sel.onchange=()=>{save.disabled=sel.value==='keep'||cur==='multiple'};
+      if(cur==='multiple')sel.disabled=true;
+    }
     return}
   if(a==='raw'){await busy(b,async()=>{const d=await api('raw_get',{name});
     if(d.readonly&&d.pending){
@@ -11209,13 +11281,15 @@ async function portTest(name){
     [{text:_L('تست دوباره'),cls:'p',fn:btn=>busy(btn,()=>portTest(name))}],options);
 }
 async function showLogs(name,kind){
+  const epoch=++S.logEpoch;
   try{
     const d=await api('logs',{name,kind,lines:300});
+    if(epoch!==S.logEpoch)return;
     const ov=modal(_L('لاگ ')+name,'<div class="seg" style="margin-bottom:10px"><button data-k="service" class="'+(kind==='service'?'on':'')+_L('">سرویس تانل</button><button data-k="gre" class="')+(kind==='gre'?'on':'')+_L('">لینک</button></div><pre class="out" id="logOut">')+esc(d.text)+'</pre>',
       [{text:_L('بروزرسانی'),fn:()=>showLogs(name,kind)}]);
     $$('.seg button',ov).forEach(b=>b.onclick=()=>showLogs(name,b.dataset.k));
     const o=$('#logOut');o.scrollTop=o.scrollHeight;
-  }catch(e){toast(e.message,'err')}
+  }catch(e){if(epoch===S.logEpoch)toast(e.message,'err')}
 }
 
 /* ---------------- create / edit form ---------------- */
@@ -11549,9 +11623,29 @@ async function submitForm(ev){
 
 /* ---------------- core ---------------- */
 const coreDelBtn=(on,eng)=>on?'<div style="margin-top:10px"><button type="button" class="btn sm d" data-coredel="'+eng+'">'+ic('trash')+_L('حذف هسته')+'</button></div>':'';
+let coreView=0,groupBusy=false,groupResult='',groupEpoch=0;
+function paintGroup(){
+  const b=$('#raBtn'),o=$('#raOut');
+  if(!b||!o)return;
+  if(!b.dataset.original)b.dataset.original=b.innerHTML;
+  b.disabled=groupBusy;
+  b.innerHTML=groupBusy?'<span class="spin"></span>':b.dataset.original;
+  o.textContent=groupResult;o.classList.toggle('hidden',!groupResult);
+}
+async function restartGroup(){
+  if(groupBusy)return;
+  const epoch=++groupEpoch;
+  groupBusy=true;groupResult='';paintGroup();
+  try{
+    const d=await api('restart_all');
+    if(epoch===groupEpoch)groupResult=(d.log||[]).join('\n')||_L('تانلی نیست');
+  }catch(e){if(epoch===groupEpoch)toast(e.message,'err')}
+  finally{if(epoch===groupEpoch){groupBusy=false;paintGroup()}}
+}
 async function renderCore(){
+  const view=++coreView;
   const el=$('#tab-core');el.innerHTML='<div class="card"><span class="spin"></span></div>';
-  let c;try{c=await api('core_info')}catch(e){el.innerHTML='';toast(e.message,'err');return}
+  let c;try{c=await api('core_info');if(view!==coreView)return}catch(e){if(view!==coreView)return;el.innerHTML='';toast(e.message,'err');return}
   el.innerHTML=_L('<div class="form"><h2>هسته rathole</h2><div class="card">')+
    _L('<dl class="kv"><dt>وضعیت</dt><dd style="color:')+(c.installed?'var(--ok)':'var(--bad)')+'">'+(c.installed?_L('نصب شده'):_L('نصب نیست'))+'</dd>'+
    _L('<dt>نسخه</dt><dd class="ltr">')+esc(c.version||'-')+_L('</dd><dt>معماری</dt><dd class="ltr">')+esc(c.arch)+'</dd>'+
@@ -11569,7 +11663,7 @@ async function renderCore(){
   el.onclick=e=>{const b=e.target.closest('[data-coredel]');if(!b)return;const eng=b.dataset.coredel;
     modal(_L('حذف هسته'),'<p>'+_L('هسته')+' <b class="ltr">'+esc(eng)+'</b> '+_L('از این سرور حذف شود؟')+'</p><div class="hint">'+_L('فقط فایل اجرایی هسته پاک می‌شود. اگر تانلی از این هسته استفاده کند، حذف انجام نمی‌شود.')+'</div>',
       [{text:_L('بله، حذف شود'),cls:'d',fn:x=>busy(x,async()=>{await api('core_remove',{engine:eng});closeModal();toast(_L('هسته حذف شد'),'ok');renderCore()})},{text:_L('انصراف'),fn:closeModal}])};
-  $('#raBtn').onclick=e=>busy(e.currentTarget,async()=>{const d=await api('restart_all');const o=$('#raOut');o.classList.remove('hidden');o.textContent=(d.log||[]).join('\n')||_L('تانلی نیست')});
+  $('#raBtn').onclick=restartGroup;paintGroup();
 }
 
 const CORE_FILES={frp:_L('frp_X_linux_amd64.tar.gz (شامل frps و frpc)'),gost:'gost_3.x_linux_amd64.tar.gz',hysteria:'hysteria-linux-amd64',xray:'Xray-linux-64.zip',dnstt:'dnstt-linux-amd64.tar.gz',icmp:'pingtunnel-linux-amd64.tar.gz',amneziawg:'amneziawg-linux-amd64.tar.gz',udpspeeder:'udpspeeder-linux-amd64.tar.gz',phantun:'phantun-linux-amd64.zip'};
@@ -12162,6 +12256,75 @@ function renderPanelCert(c){
       toast(_L('گواهی گرفته شد؛ پنل ری‌استارت می‌شود'),'ok');setTimeout(()=>location.href=d.url,6000)}
       catch(err){log.classList.remove('hidden');log.textContent=err.message;throw err}})};
 }
+
+// Four-second night effect. Paint only the small logo area at 25 fps.
+(()=>{
+ const canvas=document.querySelector('.nightMark canvas');
+ if(!canvas||!window.matchMedia)return;
+ const c=canvas.getContext('2d');
+ if(!c)return;
+ const motion=matchMedia('(prefers-reduced-motion: reduce)');
+ const mark=canvas.previousElementSibling;
+ const sprite=document.createElement('canvas');
+ sprite.width=114;sprite.height=110;
+ const ctx=sprite.getContext('2d');
+ if(!ctx)return;
+ let ready=false,frame=0,last=-Infinity;
+ let seed=423;const rand=()=>((seed=seed*16807%2147483647)/2147483647);
+ const dust=Array.from({length:34},(_,i)=>[i*2.39996,rand(),rand(),rand()]);
+ function light(x,y,r,col,a){
+ const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,'rgba('+col+','+a+')');g.addColorStop(.38,'rgba('+col+','+a*.46+')');g.addColorStop(1,'rgba('+col+',0)');c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)}
+ function draw(t){
+ const tau=Math.PI*2,p=.5-.5*Math.cos(t*tau);
+ c.clearRect(0,0,168,168);c.save();c.translate(84,84);
+ c.globalCompositeOperation='lighter';
+ light(0,0,83,'0,70,255',.24+.42*p);
+ for(const k of [-1,1])light(39*k,-6*k,52,'0,145,255',.15+.36*p);
+ c.globalCompositeOperation='source-over';c.shadowColor='#019eff';c.shadowBlur=7+13*p;c.drawImage(sprite,-57,-55);c.shadowBlur=0;
+ c.globalCompositeOperation='lighter';
+ for(const [a,ph,v,w] of dust){
+ const u=(t*(w>.55?3:2)+ph)%1,ang=a+.23*Math.sin(u*3.14),r=40+u*(21+v*15);
+ let x=r*Math.cos(ang),y=r*Math.sin(ang)-7*u;
+ const f=Math.sin(Math.PI*u)**1.5,sz=.9+1.6*v;
+ c.globalAlpha=f;light(x,y,sz*4.4,'0,133,255',.9);
+ c.fillStyle=w>.5?'#edffff':'#28c6ff';c.beginPath();c.arc(x,y,sz,0,tau);c.fill();
+ }
+ for(const [x,y,ph] of [[-43,-41,.13],[44,41,.37],[43,-42,.66],[-45,40,.87],[-3,0,.51]]){
+ const f=Math.max(0,Math.cos((t-ph)*tau))**24;
+ c.globalAlpha=f;light(x,y,23,'63,195,255',.85);light(x,y,7,'211,252,255',1);
+ c.fillStyle='white';c.beginPath();for(let j=0;j<8;j++){const a=j*Math.PI/4+.14,r=j%2?2:9+8*f;c.lineTo(x+r*Math.cos(a),y+r*Math.sin(a))}c.closePath();c.fill();
+ }
+ c.restore();
+ }
+ function tick(now){
+   if(now-last>=39){
+     last=now;
+     draw((now%4000)/4000);
+   }
+   frame=requestAnimationFrame(tick);
+ }
+ function sync(){
+   cancelAnimationFrame(frame);
+   frame=0;
+   if(ready&&!document.hidden&&!motion.matches&&document.documentElement.dataset.theme==='dark'&&canvas.getClientRects().length){
+     last=-Infinity;
+     frame=requestAnimationFrame(tick);
+   }
+ }
+ function load(){
+   if(!mark.naturalWidth)return;
+   ctx.drawImage(mark,0,0,114,110);
+   ready=true;
+   sync();
+ }
+ const observer=new MutationObserver(sync);
+ observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+ observer.observe(document.getElementById('app'),{attributes:true,attributeFilter:['class']});
+ document.addEventListener('visibilitychange',sync);
+ if(motion.addEventListener)motion.addEventListener('change',sync);
+ else motion.addListener(sync);
+ if(mark.complete)load();else mark.addEventListener('load',load,{once:true});
+})();
 
 /* ---------------- boot ---------------- */
 (async()=>{try{const d=await api('list');S.tunnels=d.tunnels;S.sys=d.system;showApp(true)}catch(e){showLogin()}})();
