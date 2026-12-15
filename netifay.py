@@ -43,7 +43,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 START_CHECK_DELAY = 2
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
@@ -5324,7 +5324,7 @@ def fetch_core(eng):
         if arch not in WS_SHA256:
             raise ApiError("WSTunnel: معماری پشتیبانی نمی‌شود")
         urls = [
-            "https://raw.githubusercontent.com/%s/main/cores/%s" % (core_repo(), core_asset(eng)),
+            url,
             "https://github.com/erebe/wstunnel/releases/download/v11.1.0/wstunnel_11.1.0_linux_%s.tar.gz" % arch,
         ]
     else:
@@ -12033,7 +12033,7 @@ async function renderGenCores(){
     return '<div class="card" style="margin-bottom:10px" data-eng="'+k+'"><h4>'+esc(x.label)+_L('</h4><dl class="kv"><dt>وضعیت</dt><dd style="color:')+(x.installed?'var(--ok)':'var(--bad)')+'">'+(x.installed?_L('نصب شده'):(x.have.length?_L('ناقص (')+esc(x.have.join(', '))+')':_L('نصب نیست')))+'</dd>'+
       _L('<dt>نسخه</dt><dd class="ltr">')+esc(x.version||'-')+_L('</dd><dt>پوشه</dt><dd class="ltr">')+esc(x.dir)+'</dd></dl>'+
       _L('<div class="hint" style="margin:6px 0">فایل: <span class="ltr">')+esc(CORE_FILES[k]||'')+_L('</span> (یا arm64)</div>')+
-      _L('<div class="inline"><input type="file" class="gcFile"><button class="btn p" data-gc="up">آپلود</button><button class="btn" data-gc="dl">')+(k==='wstunnel'?wsLabel('دانلود رسمی WSTunnel','Official WSTunnel download',"下载官方 WSTunnel","Скачать WSTunnel из официального источника"):_L('دانلود از مخزن NETIFAY'))+'</button></div></div>'.replace(/<\/div>$/,'')+coreDelBtn(x.installed||(x.have&&x.have.length),k)+'</div>'}).join('');
+      _L('<div class="inline"><input type="file" class="gcFile"><button class="btn p" data-gc="up">آپلود</button><button class="btn" data-gc="dl">')+_L('دانلود از مخزن NETIFAY')+'</button></div></div>'.replace(/<\/div>$/,'')+coreDelBtn(x.installed||(x.have&&x.have.length),k)+'</div>'}).join('');
   box.onclick=e=>{const b=e.target.closest('[data-gc]');if(!b)return;const card=b.closest('[data-eng]'),eng=card.dataset.eng;
     if(b.dataset.gc==='dl')return busy(b,async()=>{const d=await api('gen_core_download',{engine:eng});toast(eng+_L(' نصب شد: ')+(d.version||''),'ok');renderGenCores()});
     const f=$('.gcFile',card).files[0];if(!f){toast(_L('فایلی انتخاب نشده'),'err');return}

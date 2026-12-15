@@ -53,9 +53,9 @@ netifay
 
 ### WSTunnel
 
-[Linux AMD64](cores/wstunnel-linux-amd64.tar.gz) · [Linux ARM64](cores/wstunnel-linux-arm64.tar.gz) · [SHA-256](cores/SHA256SUMS.txt)
+[Linux AMD64](https://github.com/NETplusiran/NETIFAY/releases/download/cores/wstunnel-linux-amd64.tar.gz) · [Linux ARM64](https://github.com/NETplusiran/NETIFAY/releases/download/cores/wstunnel-linux-arm64.tar.gz) · [Cores](https://github.com/NETplusiran/NETIFAY/releases/tag/cores)
 
-پنل ابتدا از پوشهٔ cores همین مخزن دانلود می‌کند. در صورت در دسترس نبودن فایل، نسخهٔ رسمی را دریافت می‌کند. اگر هش فایل مطابقت نداشته باشد نصب متوقف می‌شود.
+پنل ابتدا از انتشار Cores همین مخزن دانلود می‌کند. در صورت در دسترس نبودن فایل، نسخهٔ رسمی را دریافت می‌کند. اگر هش فایل مطابقت نداشته باشد نصب متوقف می‌شود.
 
 در بخش هسته‌ها روی هر دو سرور، [WSTunnel](https://github.com/erebe/wstunnel) را دانلود کنید یا آرشیو لینوکس متناسب با معماری سرور را وارد کنید. دانلود خودکار نسخهٔ 11.1.0 برای amd64 و arm64 با بررسی SHA-256 انجام می‌شود.
 
