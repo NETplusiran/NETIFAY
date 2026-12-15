@@ -43,7 +43,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 START_CHECK_DELAY = 2
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
@@ -2411,7 +2411,15 @@ def _listener_ports(t):
         out.append((awg_port(t["port"]), "udp", "AmneziaWG"))
     for lp in (t.get("layer_ports") or []):
         out.append((int(lp), "udp", "لایه FEC/FakeTCP"))
-    listener = GEN[eng]["listener"] if eng in GEN else "iran"
+    if eng == "wstunnel" and not t.get("ws"):
+        if t.get("damaged"):
+            return out + [(t["port"], proto, "WSTunnel") for proto in ("tcp","udp")]
+        raise ApiError("WSTunnel: تنظیمات ناقص است")
+    listener = ws_listener(t) if eng == "wstunnel" else GEN[eng]["listener"] if eng in GEN else "iran"
+    if eng == "wstunnel" and t["role"] == "iran":
+        for key in ("socks", "http_proxy_port"):
+            if t["ws"][key]:
+                out.append((t["ws"][key], "tcp", "WSTunnel proxy"))
     if listener == t["role"] and eng not in ("iptables", "icmp"):
         P = int(t["port"])
         if eng == "hysteria" and t.get("faketcp"):
@@ -2424,12 +2432,13 @@ def _listener_ports(t):
         else:
             out.append((P, "tcp", "تانل"))
             if (eng == "frp" and t.get("protocol") in ("kcp", "quic")) or \
+                    (eng == "wstunnel" and t["ws"]["scheme"] == "wts") or \
                     (eng == "gost" and t.get("transport") in ("kcp", "quic")):
                 out.append((P, "udp", "تانل"))
     return out
 
 
-ENGINE_PROCS = ("rathole", "backhaul", "frps", "frpc", "gost", "hysteria", "xray", "dnstt-server", "dnstt-client",
+ENGINE_PROCS = ("wstunnel", "rathole", "backhaul", "frps", "frpc", "gost", "hysteria", "xray", "dnstt-server", "dnstt-client",
                 "pingtunnel", "speederv2", "phantun_client", "phantun_server", "amneziawg-go")
 
 
@@ -3295,8 +3304,8 @@ def a_port_test(p):
         gre_ok = run(["ping", "-c", "2", "-W", "1", "-i", "0.3", peer], timeout=6)[0] == 0
     # established tunnel connections (server: inbound on tunnel port, client: outbound to it)
     eng = t.get("engine", "rathole")
-    listener = GEN[eng]["listener"] if eng in GEN else "iran"
-    udp_tunnel = eng == "hysteria" or (eng == "frp" and t.get("protocol") in ("kcp", "quic")) \
+    listener = ws_listener(t) if eng == "wstunnel" else GEN[eng]["listener"] if eng in GEN else "iran"
+    udp_tunnel = (eng == "wstunnel" and t["ws"]["scheme"] == "wts") or eng == "hysteria" or (eng == "frp" and t.get("protocol") in ("kcp", "quic")) \
         or (eng == "gost" and t.get("transport") in ("kcp", "quic"))
     tunnel_conns = None
     if listener and not udp_tunnel and eng not in ("dnstt", "icmp", "iptables"):
@@ -3390,7 +3399,7 @@ def a_port_test(p):
                 problems.append("اتصال به سرویس محلی %d بار رد شد" % d["refused"])
         if not problems and d["eof"] > 20:
             problems.append("قطع و وصل زیاد (%d بار early eof)" % d["eof"])
-        uncertain = (eng in ("icmp", "dnstt") and (not ir or typ != "tcp")) or (
+        uncertain = (eng == "wstunnel" and typ == "udp") or (eng in ("icmp", "dnstt") and (not ir or typ != "tcp")) or (
             ir and eng != "iptables" and typ == "tcp" and not row["e2e"])
         row["ok"] = None if uncertain and not problems else not problems
         row["problems"] = problems
@@ -3435,7 +3444,7 @@ def a_cron(p):
 
 
 def _raw_readonly(name, eng):
-    return eng in ("iptables", "dnstt") or (eng == "icmp" and name.startswith("iran"))
+    return eng in ("iptables", "dnstt", "wstunnel") or (eng == "icmp" and name.startswith("iran"))
 
 
 def a_raw_get(p):
@@ -4112,6 +4121,9 @@ import uuid as _uuid
 import base64 as _b64
 
 GEN = {
+    "wstunnel": {"dir": os.environ.get("RP_WST_DIR", "/root/wstunnel-core"), "ext": "conf",
+                 "bins": ["wstunnel"], "label": "WSTunnel", "repo": "erebe/wstunnel",
+                 "listener": "iran", "dialer": "kharej", "udp": True},
     "iptables": {"dir": os.environ.get("RP_IPT_DIR", "/root/iptables-core"), "ext": "sh", "bins": [],
                  "listener": None, "dialer": "iran", "udp": True, "label": "iptables"},
     "frp": {"dir": os.environ.get("RP_FRP_DIR", "/root/frp-core"), "ext": "toml", "bins": ["frps", "frpc"],
@@ -4244,7 +4256,190 @@ def _plain(host):
     return host[1:-1] if host.startswith("[") else host
 
 
+# WSTunnel 11.1.0: the public service ports stay on Iran in both directions.
+WS_SHA256 = {
+    "amd64": "512edf4e7bb64fc133522220123514868fae75b5bae4124b53e396787276aa23",
+    "arm64": "148895f957a68be39e2b65d28c5f2065b9c58c4a0cfd48c560b2b3267f398464",
+}
+
+
+def ws_listener(t):
+    return "iran" if t["ws"]["direction"] == "reverse" else "kharej"
+
+
+def ws_options(p):
+    data = p.get("ws") or {}
+    if not isinstance(data, dict):
+        raise ApiError("WSTunnel: تنظیمات نامعتبر")
+    w = {}
+    for key, choices in {
+        "direction": ("reverse", "forward"), "scheme": ("wss", "ws", "https", "http", "wts"),
+        "tls": ("self", "domain", "profile", "mtls"), "bind": ("0.0.0.0", "127.0.0.1", "[::]", "[::1]"),
+        "level": ("INFO", "WARN", "ERROR", "DEBUG", "TRACE", "OFF"),
+    }.items():
+        value = data.get(key, choices[0])
+        if value not in choices:
+            raise ApiError("WSTunnel: " + key)
+        w[key] = value
+    for key, lo, hi, default in (
+        ("pool", 0, 128, 0), ("ping", 0, 3600, 30), ("udp_timeout", 0, 86400, 30),
+        ("retry", 1, 3600, 300), ("reverse_retry", 1, 3600, 1), ("idle", 1, 86400, 180),
+        ("threads", 0, 128, 0), ("mark", 0, 4294967295, 0), ("socks", 0, 65535, 0),
+        ("http_proxy_port", 0, 65535, 0), ("unix", 0, 65535, 0)):
+        w[key] = v_int(data.get(key), "WSTunnel " + key, lo, hi, default)
+    for k in ("mask", "prefer4", "proxy_protocol", "headers", "proxy_auth", "allow_plain", "custom_ca"):
+        w[k] = data.get(k, False) is True
+    for k in ("domain", "profile", "resolver", "proxy", "sni"):
+        w[k] = str(data.get(k) or "").strip()
+    if w["profile"] and not re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", w["profile"]):
+        raise ApiError("WSTunnel: نام پروفایل نامعتبر است")
+    for k in ("sni", "domain"):
+        if w[k]:
+            w[k] = v_host(w[k], "WSTunnel " + k)
+    if w["scheme"] in ("ws", "http"):
+        if not w["allow_plain"] or w["tls"] == "mtls":
+            raise ApiError("اتصال بدون TLS به تأیید نیاز دارد و با mTLS سازگار نیست")
+    elif w["tls"] == "domain" and not w["domain"]:
+        raise ApiError("دامنه گواهی را وارد کنید")
+    if w["custom_ca"] and w["tls"] == "self":
+        raise ApiError("WSTunnel: CA با حالت خودامضا قابل استفاده نیست")
+    if w["proxy"] and w["scheme"] == "wts":
+        raise ApiError("WebTransport به UDP مستقیم نیاز دارد")
+    if w["proxy"]:
+        host, _, port = w["proxy"].rpartition(":")
+        w["proxy"] = "%s:%d" % (v_host(host, "HTTP proxy"), v_port(port))
+    if w["proxy_auth"] and not w["proxy"]:
+        raise ApiError("آدرس پروکسی تنظیم نشده است")
+    if (w["tls"] in ("profile", "mtls") or w["headers"] or w["proxy_auth"] or w["custom_ca"]) and not w["profile"]:
+        raise ApiError("نام پروفایل محلی WSTunnel لازم است")
+    if w["resolver"]:
+        if len(w["resolver"]) > 1024:
+            raise ApiError("WSTunnel DNS")
+        for dns in w["resolver"].split(","):
+            if not re.fullmatch(r"(?:dns(?:\+https|\+tls)?|system)://[A-Za-z0-9.:-]+(?:\?sni=[a-zA-Z0-9.-]+)?", dns):
+                raise ApiError("WSTunnel: DNS resolver نامعتبر است")
+    return w
+
+
+def ws_profile(t):
+    return os.path.join(GEN["wstunnel"]["dir"], "profiles", t["ws"]["profile"])
+
+
+def ws_certs(t):
+    w = t["ws"]
+    server = t["role"] == ws_listener(t)
+    if w["scheme"] in ("http", "ws") or (not server and w["tls"] != "mtls"):
+        return []
+    if w["tls"] == "self":
+        return list(gen_cert_paths(t["name"], "wstunnel"))
+    if w["tls"] == "domain":
+        root = os.path.join("/etc/letsencrypt/live", w["domain"])
+        return [os.path.join(root, f) for f in ("fullchain.pem", "privkey.pem")]
+    files = ["cert.pem", "key.pem"]
+    if server and w["tls"] == "mtls":
+        files.append("ca.pem")
+    return [os.path.join(ws_profile(t), f) for f in files]
+
+
+def ws_prepare(t):
+    w = t["ws"]
+    server = t["role"] == ws_listener(t)
+    paths = ws_certs(t)
+    if paths and w["tls"] == "self":
+        ensure_gen_cert(t["name"], "wstunnel")
+        paths = []
+    if w["custom_ca"] and not server:
+        paths.append(os.path.join(ws_profile(t), "ca.pem"))
+    if w["headers"] and not server:
+        paths.append(os.path.join(ws_profile(t), "headers.txt"))
+    if w["proxy_auth"]:
+        paths.append(os.path.join(ws_profile(t), "proxy.env"))
+    for path in paths:
+        if not os.path.isfile(path) or not os.access(path, os.R_OK):
+            raise ApiError("WSTunnel: فایل مورد نیاز در این سرور پیدا نشد: " + path)
+    if not server and w["scheme"] not in ("ws", "http") and w["tls"] != "self":
+        if not (w["sni"] or w["domain"]) and t["mode"] == "gre":
+            raise ApiError("نام دامنهٔ گواهی را برای اتصال روی لینک وارد کنید")
+
+
+def ws_config(t):
+    w = t["ws"]
+    # No bearer token in ExecStart, process listing or the public unit.
+    prefix = hashlib.sha256(t["token"].encode()).hexdigest()
+    if t["role"] != ws_listener(t):
+        if w["tls"] == "mtls":
+            return "# Client identity from the mTLS certificate\n"
+        return "WSTUNNEL_HTTP_UPGRADE_PATH_PREFIX=" + prefix + "\n"
+    match = "!Any" if w["tls"] == "mtls" else '!PathPrefix "^%s$"' % prefix
+    lines = ["restrictions:", "  - name: NETIFAY", "    match:", "      - " + match, "    allow:"]
+    reverse = w["direction"] == "reverse"
+    for typ in ("tcp", "udp"):
+        ports = [str(x["port"]) for x in t["services"] if x["type"] == typ]
+        if not ports:
+            continue
+        lines += ["      - !" + ("ReverseTunnel" if reverse else "Tunnel"),
+                  "        protocol: [%s]" % typ.title(), "        port: [%s]" % ", ".join(ports)]
+        if reverse:
+            network = {"0.0.0.0":"0.0.0.0/0", "127.0.0.1":"127.0.0.1/32", "[::]":"'::/0'", "[::1]":"'::1/128'"}
+            lines.append("        cidr: [%s]" % network[w["bind"]])
+        else:
+            lines += ["        host: '^127[.]0[.]0[.]1$'", "        cidr: [127.0.0.1/32]"]
+    return "\n".join(lines) + "\n"
+
+
+def ws_args(t):
+    w = t["ws"]
+    server = t["role"] == ws_listener(t)
+    secure = w["scheme"] in ("wss", "https", "wts")
+    args = [gen_bin("wstunnel"), "server" if server else "client", "--no-color", "--log-lvl", w["level"],
+            "--websocket-ping-frequency", "%ds" % w["ping"]]
+    if w["mark"]:
+        args += ["--socket-so-mark", str(w["mark"])]
+    if w["threads"]:
+        args += ["--nb-worker-threads", str(w["threads"])]
+    if w["mask"]:
+        args.append("--websocket-mask-frame")
+    if w["prefer4"]:
+        args.append("--dns-resolver-prefer-ipv4")
+    if w["proxy"]:
+        args += ["--http-proxy", w["proxy"]]
+    if w["resolver"]:
+        for dns in w["resolver"].split(","):
+            args += ["--dns-resolver", dns]
+    for opt, path in zip(("certificate", "private-key", "client-ca-certs"), ws_certs(t)):
+        args += ["--tls-" + opt, path]
+    if server:
+        scheme = "wts" if w["scheme"] == "wts" else ("wss" if secure else "ws")
+        args += ["--restrict-config", p_cfg(t["name"], "wstunnel"),
+                 "--remote-to-local-server-idle-timeout", "%ds" % w["idle"],
+                 "%s://%s:%d" % (scheme, gen_bind_host(t), t["port"])]
+        return args
+    args += ["--connection-min-idle", str(w["pool"]), "--connection-retry-max-backoff", "%ds" % w["retry"],
+             "--reverse-tunnel-connection-retry-max-backoff", "%ds" % w["reverse_retry"]]
+    if secure and w["tls"] != "self":
+        args.append("--tls-verify-certificate")
+    if secure and (w["sni"] or w["domain"]):
+        args += ["--tls-sni-override", w["sni"] or w["domain"]]
+    if w["headers"]:
+        args += ["--http-headers-file", os.path.join(ws_profile(t), "headers.txt")]
+    for x in t["services"]:
+        port, typ = x["port"], x["type"]
+        suffix = "?timeout_sec=%d" % w["udp_timeout"] if typ == "udp" else ("?proxy_protocol" if w["proxy_protocol"] else "")
+        args += ["-R" if w["direction"] == "reverse" else "-L",
+                 "%s://%s:%d:127.0.0.1:%d%s" % (typ, w["bind"], port, port, suffix)]
+    for key, protocol in (("socks", "socks5"), ("http_proxy_port", "http")):
+        if w[key]:
+            args += ["-L", "%s://127.0.0.1:%d" % (protocol, w[key])]
+    if w["unix"]:
+        args += ["-L", "unix://%s:127.0.0.1:%d" % (p_extra(t["name"], "wstunnel", "sock"), w["unix"])]
+    args.append("%s://%s:%d" % (w["scheme"], gen_link_target(t), t["port"]))
+    return args
+
+
+
 def gen_engine_config(t):
+    if t["engine"] == "wstunnel":
+        return ws_config(t)
     eng, role, P = t["engine"], t["role"], t["port"]
     tcp = [s_["port"] for s_ in t["services"] if s_["type"] == "tcp"]
     udp = [s_["port"] for s_ in t["services"] if s_["type"] == "udp"]
@@ -4517,6 +4712,8 @@ def ensure_gen_cert(name, eng):
 def gen_exec(t):
     eng, role = t["engine"], t["role"]
     cfg = p_cfg(t["name"], eng)
+    if eng == "wstunnel":
+        return " ".join(shlex.quote(x.replace("%", "%%").replace("$", "$$")) for x in ws_args(t))
     if eng == "frp":
         return "%s -c %s" % (gen_bin(eng, "frps" if role == "iran" else "frpc"), cfg)
     if eng == "gost":
@@ -4546,6 +4743,16 @@ def gen_service_unit(t):
     link = t["mode"] == "gre"
     pre = ("ExecStartPre=/bin/bash %s\n" % p_gre(name, eng)) if link else ""
     post = ""
+    if eng == "wstunnel":
+        pre += "UMask=0077\nUnsetEnvironment=NO_COLOR HTTP_PROXY HTTPS_PROXY http_proxy https_proxy\n"
+        if t["role"] != ws_listener(t):
+            pre += "EnvironmentFile=%s\n" % p_cfg(name, eng)
+            if t["ws"]["unix"]:
+                post += "ExecStopPost=-/bin/rm -f -- %s\n" % p_extra(name, eng, "sock")
+            if t["ws"]["custom_ca"]:
+                pre += "Environment=SSL_CERT_FILE=%s/ca.pem\n" % ws_profile(t)
+        if t["ws"]["proxy_auth"]:
+            pre += "EnvironmentFile=%s/proxy.env\n" % ws_profile(t)
     if eng == "dnstt" and t["role"] == "kharej":
         pre += "ExecStartPre=/bin/bash %s up\n" % p_extra(name, eng, "nat.sh")
         post += "ExecStopPost=/bin/bash %s down\n" % p_extra(name, eng, "nat.sh")
@@ -4582,6 +4789,10 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
             v_int(p.get("port"), "شماره تانل", 10, 65535)
     name = "%s%d" % (role, port)
     t = {"name": name, "role": role, "port": port, "engine": eng, "ipv6": False}
+    if eng == "wstunnel":
+        t["ws"] = w = ws_options(p)
+        listener = ws_listener(t)
+        info = dict(info, listener=listener, dialer="kharej" if listener == "iran" else "iran")
     mode = p.get("mode") or ("direct" if eng in ("dnstt", "icmp") else "gre")
     if mode not in ("gre", "direct"):
         raise ApiError("برای %s نوع اتصال باید لینک (GRE/IPIP/6to4) یا مستقیم باشد" % info["label"])
@@ -4700,6 +4911,18 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
     if eng == "dnstt" and len(svcs) != 1:
         raise ApiError("هر تانل DNS فقط یک پورت سرویس (TCP) دارد؛ برای پورت دیگر یک تانل DNS دیگر با دامنه دیگر بسازید")
     t["services"] = sorted(svcs, key=lambda x: (x["port"], x["type"]))
+    if eng == "wstunnel":
+        if len(t["token"]) < 8:
+            raise ApiError("توکن WSTunnel باید حداقل ۸ کاراکتر باشد")
+        if w["direction"] != "forward" and any(w[k] for k in ("socks", "http_proxy_port", "unix", "proxy_protocol")):
+            raise ApiError("پروکسی محلی، Unix و PROXY protocol فقط در حالت Forward کاربرد دارند")
+        if w["unix"] and (w["unix"], "tcp") not in seen:
+            raise ApiError("پورت مقصد Unix باید در فهرست سرویس‌های TCP باشد")
+        if any(sp == port for sp, _ in seen):
+            raise ApiError("پورت WSTunnel را جدا از پورت‌های سرویس انتخاب کنید")
+        mine = [(num, proto) for num, proto, _ in _listener_ports(t)]
+        if len(set(mine)) != len(mine):
+            raise ApiError("پورت تکراری در تنظیمات WSTunnel")
     if preview:
         # Internal layer ports can be reassigned on this host during restore.
         return t
@@ -4710,6 +4933,9 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
         for x in t["services"]:
             if (x["port"], x["type"]) not in old_ports and x["port"] in busy[x["type"]]:
                 raise ApiError("پورت %d/%s روی این سرور در حال استفاده است" % (x["port"], x["type"]))
+    if eng == "wstunnel":
+        exempt = {(num, typ) for num, typ, _ in _listener_ports(existing)} if existing else set()
+        _check_restore_ports(t, busy, exempt)
     if not existing and info["listener"] == role and eng not in ("iptables", "icmp"):
         proto = "udp" if (eng in ("hysteria", "dnstt") and not t["faketcp"]) or (eng == "frp" and t["protocol"] in ("kcp", "quic")) \
             or (eng == "gost" and t["transport"] in ("kcp", "quic")) else "tcp"
@@ -4733,7 +4959,7 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
     return t
 
 
-META_KEYS = ("engine", "role", "port", "mode", "link", "mtu", "local_domain", "remote_domain", "gre_ip", "peer_ip",
+META_KEYS = ("ws", "engine", "role", "port", "mode", "link", "mtu", "local_domain", "remote_domain", "gre_ip", "peer_ip",
              "remote_host", "token", "services", "protocol", "tcp_mux", "pool", "transport", "obfs", "xsec", "sni",
              "fec", "faketcp", "mptcp", "mptcp_ips", "dns_domain", "resolver", "icmp_quiet", "layer_ports")
 
@@ -4756,6 +4982,8 @@ def _parse_gen(name, eng, meta):
         v_port(service.get("port"))
     m = NAME_RE.match(name)
     t = {k: meta.get(k) for k in META_KEYS}
+    if eng == "wstunnel":
+        t["ws"] = ws_options(meta)
     t.update({"name": name, "engine": eng, "role": m.group(1), "port": int(m.group(2))})
     t["services"] = t.get("services") or []
     t["link"] = t.get("link") or "gre"
@@ -4802,6 +5030,8 @@ def write_gen(t):
             os.remove(p_gre(name, eng))
         except FileNotFoundError:
             pass
+    if eng == "wstunnel":
+        ws_prepare(t)
     if eng == "hysteria" and t["role"] == "kharej":
         ensure_gen_cert(name, eng)
     need_addons(t)
@@ -4829,7 +5059,7 @@ def write_gen(t):
         write_file(p_extra(name, eng, "layers.sh"), gen_hy_layers(t), 0o700)
     if eng == "xray" and t.get("mptcp"):
         write_file(p_extra(name, eng, "mptcp.sh"), gen_mptcp_script(t), 0o700)
-    write_file(p_meta(name, eng), json.dumps({k: t.get(k) for k in META_KEYS}, indent=2, ensure_ascii=False), 0o600)
+    write_file(p_meta(name, eng), json.dumps({k: t.get(k) for k in META_KEYS if k != "ws" or eng == "wstunnel"}, indent=2, ensure_ascii=False), 0o600)
     write_file(p_cfg(name, eng), gen_engine_config(t), 0o700 if eng == "iptables" else 0o600)
     write_file(p_service(name, eng), gen_service_unit(t))
 
@@ -4986,6 +5216,10 @@ def install_gen_bytes(eng, data, filename=""):
                 raise ApiError("%s یک باینری لینوکس (ELF) نیست" % w)
             tmp = os.path.join(tmpdir, w)
             _write_bytes(tmp, blob, 0o755)
+            if eng == "wstunnel":
+                rc, ver = run([tmp, "--version"], timeout=5)
+                if rc or not re.match(r"^wstunnel(?:-cli)? v?11\.([1-9]\d*)\.", ver.strip()):
+                    raise ApiError("WSTunnel 11.1.x یا جدیدتر از شاخهٔ 11 لازم است")
             rc, out = run([tmp, "-h"], timeout=5)
             # Some CLIs return a usage status for -h. Never accept signals or silent errors.
             usage = rc in (1, 2) and any(k in out.lower() for k in ("usage", "help", "options:", "flags:"))
@@ -5076,25 +5310,43 @@ def core_asset(eng):
         if a == "amd64" and "libssl.so.3" not in run(["ldconfig", "-p"])[1]:
             return "rathole-musl-linux-amd64.zip"   # static build for Ubuntu 20.04 / Debian 11
         return "rathole-linux-%s.zip" % a
-    return {"backhaul": "backhaul-linux-%s.tar.gz", "frp": "frp-linux-%s.tar.gz", "gost": "gost-linux-%s.tar.gz",
+    return {"wstunnel": "wstunnel-linux-%s.tar.gz", "backhaul": "backhaul-linux-%s.tar.gz", "frp": "frp-linux-%s.tar.gz", "gost": "gost-linux-%s.tar.gz",
             "hysteria": "hysteria-linux-%s", "xray": "xray-linux-%s.zip", "dnstt": "dnstt-linux-%s.tar.gz",
             "icmp": "pingtunnel-linux-%s.tar.gz", "amneziawg": "amneziawg-linux-%s.tar.gz",
             "udpspeeder": "udpspeeder-linux-%s.tar.gz", "phantun": "phantun-linux-%s.zip"}[eng] % a
 
 
 def fetch_core(eng):
-    """Download a core from github.com/<repo>/releases/download/cores/<asset>."""
+    """Download a mirrored core. WSTunnel also has a pinned upstream fallback."""
     url = "https://github.com/%s/releases/download/%s/%s" % (core_repo(), CORES_TAG, core_asset(eng))
+    if eng == "wstunnel":
+        arch = core_arch()
+        if arch not in WS_SHA256:
+            raise ApiError("WSTunnel: معماری پشتیبانی نمی‌شود")
+        urls = [
+            "https://raw.githubusercontent.com/%s/main/cores/%s" % (core_repo(), core_asset(eng)),
+            "https://github.com/erebe/wstunnel/releases/download/v11.1.0/wstunnel_11.1.0_linux_%s.tar.gz" % arch,
+        ]
+    else:
+        urls = [url]
     fd, tmp = tempfile.mkstemp()
     os.close(fd)
     try:
-        rc, out = run(["curl", "-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "240",
-                       "-o", tmp, url], timeout=260)
-        if rc != 0 or os.path.getsize(tmp) < 1024:
-            raise ApiError("دانلود از مخزن NETIFAY ناموفق بود (%s). اتصال سرور به github.com را چک کنید یا فایل را دستی آپلود کنید. %s"
-                           % (url, out.strip()[:160]))
-        with open(tmp, "rb") as f:
-            return f.read(), url
+        for url in urls:
+            limit = 45 if len(urls) > 1 and url == urls[0] else 240
+            rc, out = run(["curl", "-fsSL", "--retry", "0" if limit == 45 else "2", "--connect-timeout", "15",
+                           "--max-time", str(limit), "-o", tmp, url], timeout=limit + 20)
+            if rc != 0 or os.path.getsize(tmp) < 1024:
+                continue
+            with open(tmp, "rb") as f:
+                data = f.read()
+            if eng == "wstunnel" and hashlib.sha256(data).hexdigest() != WS_SHA256[arch]:
+                raise ApiError("WSTunnel: SHA-256 فایل دانلودشده با نسخه رسمی مطابقت ندارد")
+            return data, url
+        if eng == "wstunnel":
+            raise ApiError("دانلود WSTunnel از گیت‌هاب انجام نشد. فایل رسمی را دستی آپلود کنید.")
+        raise ApiError("دانلود از مخزن NETIFAY ناموفق بود (%s). اتصال سرور به github.com را چک کنید یا فایل را دستی آپلود کنید. %s"
+                       % (url, out.strip()[:160]))
     finally:
         try:
             os.remove(tmp)
@@ -11165,7 +11417,7 @@ function cardHtml(t,isOpen){
   const linkPill=direct?_L('<span class="pill">مستقیم</span>'):cdn?'<span class="pill"><span class="dot '+(act?'ok':'bad')+'"></span>CDN</span>':'<span class="pill"><span class="dot '+(greOk?'ok':'bad')+'"></span>'+lkName+'</span>';
   let kv='';
   if(direct){
-    const dialSide=t.role===((ENG[t.engine]||ENG.rathole).dialer);
+    const dialSide=t.role===(t.engine==='wstunnel'?wsDial(t):(ENG[t.engine]||ENG.rathole).dialer);
     kv=t.engine==='iptables'?_L('<dt>فوروارد به</dt><dd class="ltr">')+esc(t.remote_host||'-')+'</dd>':
       '<dt>'+(dialSide?_L('مقصد'):_L('گوش دادن'))+'</dt><dd class="ltr">'+(dialSide?esc(t.remote_host||'-')+':'+esc(t.port):((t.ipv6?'[::]':'0.0.0.0')+':'+esc(t.port)))+'</dd>';
   }else if(cdn){
@@ -11179,6 +11431,7 @@ function cardHtml(t,isOpen){
   }
   const more='<dl class="kv">'+
     (t.engine==='frp'?'<dt>FRP</dt><dd class="ltr">'+esc(t.protocol)+(t.tcp_mux?' · mux':'')+(t.role==='kharej'?' · pool '+esc(t.pool):'')+'</dd>':'')+
+    (t.engine==='wstunnel'?'<dt>WSTunnel</dt><dd class="ltr">'+esc(t.ws.direction+' · '+t.ws.scheme.toUpperCase())+'</dd>':'')+
     (t.engine==='gost'?'<dt>Gost</dt><dd class="ltr">relay+'+esc(t.transport)+'</dd>':'')+
     (t.engine==='hysteria'?'<dt>Hysteria2</dt><dd>QUIC/UDP'+(t.obfs?' · obfs':'')+'</dd>':'')+
     (t.engine==='xray'?'<dt>Xray</dt><dd class="ltr">VLESS REALITY · '+esc(t.sni)+(t.mptcp?' · MPTCP':'')+'</dd>':'')+
@@ -11301,6 +11554,101 @@ function calc30(ip){
   if(r===0||r===3)return {err:_L('آخرین عدد نباید ')+last+_L(' باشد (آدرس شبکه/برادکست). مثلا ')+(base+1)+_L(' یا ')+(base+2)};
   return {peer:o.slice(0,3).join('.')+'.'+(r===1?base+2:base+1),net:o.slice(0,3).join('.')+'.'+base+'/30'};
 }
+function wsLabel(fa,en,zh,ru){return ({fa,en,zh:zh||en,ru:ru||en})[LANG]||en}
+const WS_TEXT={
+  what:["WSTunnel پورت‌های TCP و UDP ایران را به همان پورت‌ها روی 127.0.0.1 سرور خارج وصل می‌کند. جهت فقط مشخص می‌کند کدام سمت اتصال تانل را آغاز کند.", "WSTunnel maps TCP and UDP ports in Iran to the same ports on 127.0.0.1 abroad. Direction selects which side initiates the tunnel.", "WSTunnel 把伊朗端的 TCP 和 UDP 端口转发到境外端 127.0.0.1 的相同端口。方向只决定哪一端发起隧道连接。", "WSTunnel перенаправляет порты TCP и UDP в Иране на те же порты 127.0.0.1 зарубежного сервера. Направление определяет, кто открывает соединение."],
+  dir:["در Forward ایران وصل می‌شود و در Reverse خارج.", "Iran initiates Forward. The server abroad initiates Reverse.", "Forward 由伊朗端发起，Reverse 由境外端发起。", "В режиме Forward подключается Иран, в Reverse — зарубежный сервер."],
+  ports:["پورت تانل در سمت پذیرنده TCP است. برای WebTransport دسترسی UDP هم لازم است.", "Allow TCP on the listening side’s tunnel port. WebTransport also requires UDP.", "接收端需开放隧道端口的 TCP，WebTransport 还需要 UDP。", "На принимающей стороне откройте TCP на порту туннеля. Для WebTransport нужен и UDP."],
+  when:["اگر بین دو جهت اتصال جابه‌جا می‌شوید یا گواهی دوطرفه لازم دارید، WSTunnel مناسب است. برای TCP مستقیم بدون لایهٔ وب، حالت TCP در Backhaul را بررسی کنید.", "Choose WSTunnel for either connection direction or mutual TLS. For raw TCP without a web transport, consider Backhaul TCP.", "需要灵活选择连接方向或双向 TLS 时可用 WSTunnel。若需要不经过 Web 层的纯 TCP，可考虑 Backhaul TCP。", "WSTunnel удобен для выбора направления или взаимной проверки сертификатов. Для TCP без веб-транспорта рассмотрите режим TCP в Backhaul."],
+  install:["روی هر دو سرور از بخش «هسته‌ها» WSTunnel را نصب کنید. در «تانل جدید» نقش همین سرور و سپس WSTunnel را انتخاب کنید. ابتدا سمت پذیرنده را بسازید.", "Install WSTunnel under Cores on both hosts. In New tunnel select the local role and WSTunnel. Set up the listening side first.", "在两台服务器的核心页面安装 WSTunnel。新建隧道时选择本机角色和 WSTunnel，先配置接收端。", "Установите WSTunnel в разделе ядер на обоих узлах. В новой форме выберите роль текущего узла и WSTunnel. Начните с принимающей стороны."],
+  match:["در هر دو فرم جهت، روش انتقال، پورت تانل، توکن مشترک و فهرست پورت‌ها با نوع TCP یا UDP را یکسان بگذارید. در mTLS گواهی هویت را مشخص می‌کند.", "Match direction, transport, tunnel port, shared token and service ports including TCP or UDP. With mTLS, certificates identify peers.", "两端的方向、传输方式、隧道端口、共享令牌和服务端口（含 TCP 或 UDP）必须一致。mTLS 使用证书验证身份。", "На обоих узлах укажите одинаковые направление, транспорт, порт туннеля, токен и порты служб с протоколом TCP или UDP. В mTLS личность подтверждает сертификат."],
+  example:["مثال مستقیم با WSS و Reverse", "Direct example with WSS and Reverse", "WSS 反向直连示例", "Пример прямого подключения WSS в режиме Reverse"],
+  iran:["ایران پذیرنده است. Direct و Reverse و WSS را انتخاب کنید. پورت آزاد 9443 را برای تانل و 8080/TCP را برای سرویس ثبت کنید. دامنهٔ گواهی را مثلاً iran.example.org بگذارید و ذخیره کنید.", "Iran listens. Select Direct, Reverse and WSS. Use a free tunnel port such as 9443, add service 8080/TCP, enter the certificate domain, for example iran.example.org, and save.", "伊朗端监听。选择 Direct、Reverse 和 WSS。使用空闲隧道端口（如 9443），添加服务 8080/TCP，填写证书域名（如 iran.example.org）并保存。", "В Иране выберите Direct, Reverse и WSS. Укажите свободный порт туннеля, например 9443, добавьте службу 8080/TCP, введите домен сертификата, например iran.example.org, и сохраните."],
+  abroad:["در خارج همین تنظیمات را تکرار کنید و آدرس ایران را وارد کنید. نام نمونه را با دامنهٔ واقعی خودتان عوض کنید. سرویس مقصد باید در خارج روی 127.0.0.1:8080 پاسخ بدهد. اتصال را از پورت 8080 ایران بررسی کنید.", "Repeat abroad and enter the Iranian host address. Replace the sample name with your real domain. Check that the service responds on 127.0.0.1:8080 abroad, then test port 8080 in Iran.", "境外端使用相同设置并填写伊朗端地址。用实际域名替换示例域名。先确认境外端 127.0.0.1:8080 有响应，再测试伊朗端 8080 端口。", "За рубежом повторите настройки и укажите адрес узла в Иране. Замените пример своим доменом. Проверьте ответ службы на 127.0.0.1:8080 за рубежом, затем порт 8080 в Иране."],
+  link:["برای Forward نقش پذیرنده به خارج منتقل می‌شود. در حالت لینک، نوع لینک و MTU را هماهنگ کنید، آدرس محلی و مقابل را در سمت دوم جابه‌جا کنید و دو IP قابل استفاده از یک شبکهٔ /30 بدهید. AmneziaWG هستهٔ جداگانه روی هر دو سرور می‌خواهد.", "For Forward, the host abroad listens. For a network link, match link type and MTU, swap local and peer addresses on the second host and use the two host IPs in one /30. AmneziaWG needs its own core on both hosts.", "Forward 模式由境外端监听。使用网络链路时，两端的链路类型和 MTU 应一致，第二端交换本地和对端地址，分别使用同一 /30 网段的两个主机地址。两端都需单独安装 AmneziaWG 核心才能使用该链路。", "В Forward принимает зарубежный узел. Для сетевого канала согласуйте тип и MTU, поменяйте местами локальный и удалённый адреса на втором узле и используйте два адреса узлов одной сети /30. Для AmneziaWG установите отдельное ядро с обеих сторон."],
+  transport:["انتخاب روش انتقال", "Choosing a transport", "选择传输方式", "Выбор транспорта"],
+  web:["WSS از WebSocket با TLS استفاده می‌کند. برای HTTP/2 با TLS گزینهٔ HTTPS را بزنید. WS و HTTP رمزنگاری ندارند و فقط برای شبکهٔ مورد اعتماد مناسب‌اند.", "WSS uses WebSocket over TLS. Choose HTTPS for HTTP/2 over TLS. WS and HTTP are unencrypted. Use them only on trusted networks.", "WSS 是加密的 WebSocket。加密的 HTTP/2 请选择 HTTPS。WS 和 HTTP 不加密，仅用于可信网络。", "WSS использует WebSocket с TLS. Для HTTP/2 с TLS выберите HTTPS. WS и HTTP не шифруются и подходят только для доверенной сети."],
+  wts:["WebTransport از HTTP/3 استفاده می‌کند و مسیر مستقیم UDP لازم دارد. پروکسی HTTP در این حالت پشتیبانی نمی‌شود. نوع سرویس داخل تانل را جداگانه انتخاب کنید.", "WebTransport uses HTTP/3 and needs direct UDP. HTTP proxies are unsupported in this mode. Select the service protocol separately.", "WebTransport 使用 HTTP/3，需要 UDP 直连，不支持 HTTP 代理。隧道内的服务协议需单独选择。", "WebTransport работает через HTTP/3 и требует прямого UDP. HTTP-прокси в этом режиме не поддерживается. Протокол службы выбирается отдельно."],
+  cert:["گواهی‌ها و فایل‌های محلی", "Certificates and local files", "证书与本地文件", "Сертификаты и локальные файлы"],
+  domain:["برای Let's Encrypt روی پذیرنده باید fullchain.pem و privkey.pem از قبل در پوشهٔ دامنه زیر /etc/letsencrypt/live/ موجود باشند. هنگام اتصال با IP یا لینک، نام TLS را مطابق گواهی وارد کنید.", "For Let's Encrypt, the listener needs existing fullchain.pem and privkey.pem in the domain folder under /etc/letsencrypt/live/. For IP or link connections set the TLS server name to match the certificate.", "使用 Let's Encrypt 时，接收端 /etc/letsencrypt/live/ 下的域名目录必须已有 fullchain.pem 和 privkey.pem。通过 IP 或链路连接时，TLS 服务器名应与证书一致。", "Для Let's Encrypt файлы fullchain.pem и privkey.pem должны уже находиться в каталоге домена в /etc/letsencrypt/live/ на принимающем узле. При подключении по IP или каналу укажите имя TLS из сертификата."],
+  pem:["برای پروفایل office فایل‌های cert.pem و key.pem را در /root/wstunnel-core/profiles/office/ روی پذیرنده قرار دهید. در mTLS هر سمت گواهی و کلید خودش را لازم دارد. پذیرنده با ca.pem گواهی‌های کاربر را بررسی می‌کند. مرجع اختصاصی انتخاب کنید.", "For profile office, put cert.pem and key.pem in /root/wstunnel-core/profiles/office/ on the listener. For mTLS each peer needs its own pair. The listener trusts client certificates signed by ca.pem. Use a dedicated CA.", "配置名为 office 时，在接收端 /root/wstunnel-core/profiles/office/ 放置 cert.pem 和 key.pem。mTLS 要求两端各有一套证书和密钥。接收端通过 ca.pem 验证客户端证书，请使用专用 CA。", "Для профиля office положите cert.pem и key.pem в /root/wstunnel-core/profiles/office/ на принимающей стороне. При mTLS каждой стороне нужна своя пара. Принимающий узел доверяет сертификатам клиентов от центра из ca.pem. Используйте отдельный центр сертификации."],
+  ca:["برای مرجع خصوصی، ca.pem را در پروفایل آغازکننده بگذارید و گزینهٔ اعتماد را روشن کنید. کلیدها و فایل‌های پروفایل در بکاپ پنل نیستند. آن‌ها را جداگانه و امن نگه دارید و پیش از بازیابی برگردانید.", "For a private CA, place ca.pem in the initiating peer’s profile and enable trust. Profile files and their keys are excluded from panel backups. Keep a secure copy and restore them first.", "使用私有 CA 时，在发起端配置目录放入 ca.pem 并启用信任。面板备份不包含配置目录及其中的密钥。请另行安全备份并优先恢复。", "Для частного центра добавьте ca.pem в профиль инициатора и включите доверие. Файлы профиля и ключи в нём не входят в резервную копию панели. Храните их отдельно и восстановите первыми."],
+  advanced:["راهنمای تنظیمات پیشرفته", "Advanced settings explained", "高级设置说明", "Справка по расширенным настройкам"],
+  pool:["تعداد اتصال آماده، سقف انتظار برای تلاش بعدی و مهلت بی‌کاری UDP را به‌ترتیب با Pool، Backoff و UDP timeout تعیین کنید. زمان‌ها برحسب ثانیه‌اند. تعداد اتصال آمادهٔ بیشتر، منابع بیشتری مصرف می‌کند.", "Pool keeps connections ready at a resource cost. Backoff caps the wait between retries. UDP timeout expires idle UDP sessions. All times are in seconds.", "连接池保留空闲连接，会占用资源。退避上限限制重试等待时间。UDP 超时决定空闲会话的保留时间。时间单位为秒。", "Пул держит соединения наготове и расходует ресурсы. Предел задержки ограничивает ожидание повтора. Тайм-аут UDP закрывает простаивающие сеансы. Время указано в секундах."],
+  rev:["در Reverse، آغازکننده سقف تأخیر تلاش مجدد را تنظیم می‌کند. مهلت بی‌کاری سمت پذیرنده مشخص می‌کند چه مدت بدون اتصال تازه، ورودی معکوس باز بماند.", "In Reverse, the initiator sets the retry delay limit. The listener’s idle timeout controls how long a reverse listener stays open without new connections.", "Reverse 模式下，发起端设置重试延迟上限，接收端的空闲超时决定没有新连接时反向监听保留多久。", "В Reverse инициатор задаёт предел задержки повтора. Тайм-аут приёмника определяет, сколько сохранять обратный порт без новых подключений."],
+  ping:["Ping دوره‌ای WebSocket اتصال را بررسی می‌کند. صفر آن را خاموش می‌کند. ماسک فریم جای TLS را نمی‌گیرد. برای انتخاب خودکار تعداد تردها صفر بگذارید و فقط برای عیب‌یابی موقت از DEBUG استفاده کنید.", "WebSocket ping checks the connection periodically. Zero disables it. Frame masking does not encrypt data. Zero threads selects automatic sizing. Use DEBUG only while diagnosing issues.", "WebSocket 心跳定期检查连接，设为 0 可关闭。帧掩码不提供加密。线程数设为 0 表示自动。仅在排错时临时使用 DEBUG。", "Проверка WebSocket ping выполняется периодически. Ноль отключает её. Маска кадров не шифрует данные. Ноль потоков означает автовыбор. Включайте DEBUG только для диагностики."],
+  dns:["برای DNS پیش‌فرض کادر را خالی بگذارید. چند نشانی را با ویرگول انگلیسی جدا کنید. ترجیح IPv4 روی انتخاب آدرس اثر دارد. SO_MARK را فقط برای مسیریابی مبتنی بر علامت تغییر دهید.", "Leave DNS blank for the default or separate resolvers with commas. Prefer IPv4 changes address selection. Change SO_MARK only for mark-based routing.", "DNS 留空使用默认值，多个地址用英文逗号分隔。优先 IPv4 会影响地址选择。仅在使用标记路由时修改 SO_MARK。", "Оставьте DNS пустым для стандартных настроек или разделите адреса запятыми. Приоритет IPv4 влияет на выбор адреса. Меняйте SO_MARK только для маршрутизации по меткам."],
+  proxy:["در پروفایل، هر هدر را در یک خط headers.txt بگذارید. نشانی پروکسی باید host:port باشد. در proxy.env مقادیر WSTUNNEL_HTTP_PROXY_LOGIN و WSTUNNEL_HTTP_PROXY_PASSWORD را در دو خط به شکل KEY=value و با دسترسی محدود ذخیره کنید.", "In the profile, put one header per line in headers.txt. Enter the proxy as host:port. Restrict access to proxy.env and set WSTUNNEL_HTTP_PROXY_LOGIN and WSTUNNEL_HTTP_PROXY_PASSWORD on separate KEY=value lines.", "在配置目录的 headers.txt 中每行填写一个请求头。代理格式为 host:port。限制 proxy.env 的访问权限，按 KEY=value 分两行填写 WSTUNNEL_HTTP_PROXY_LOGIN 和 WSTUNNEL_HTTP_PROXY_PASSWORD。", "В headers.txt профиля укажите по одному заголовку на строку. Формат прокси — host:port. Ограничьте доступ к proxy.env и запишите WSTUNNEL_HTTP_PROXY_LOGIN и WSTUNNEL_HTTP_PROXY_PASSWORD отдельными строками KEY=value."],
+  local:["آدرس 127.0.0.1 فقط محلی است و 0.0.0.0 روی همهٔ رابط‌های IPv4 گوش می‌دهد. در Forward روی ایران، SOCKS5 و HTTP CONNECT فقط محلی‌اند. برای Unix پورت TCP موجود را بدهید. PROXY v2 فقط برای مقصد سازگار است.", "127.0.0.1 is local only. 0.0.0.0 listens on all IPv4 interfaces. In Forward, SOCKS5 and HTTP CONNECT listen locally in Iran. For Unix choose a listed TCP port. Enable PROXY v2 only if the destination supports it.", "127.0.0.1 仅本机可用，0.0.0.0 监听全部 IPv4 接口。在 Forward 下，SOCKS5 和 HTTP CONNECT 仅在伊朗端本机监听。Unix 需选择已列出的 TCP 端口。目标支持时才启用 PROXY v2。", "127.0.0.1 доступен локально, а 0.0.0.0 слушает все интерфейсы IPv4. В Forward SOCKS5 и HTTP CONNECT доступны локально в Иране. Для Unix укажите TCP-порт из списка. Включайте PROXY v2 только при поддержке получателем."],
+  trouble:["رفع اشکال و نگهداری", "Troubleshooting and maintenance", "排错与维护", "Диагностика и обслуживание"],
+  test:["اگر سرویس فعال است ولی داده نمی‌رسد، ابتدا پاسخ سرویس مقصد، نوع پورت و سپس آدرس اتصال، توکن و لاگ هر دو سمت را بررسی کنید. برای UDP با خود برنامه هم تست کنید. در خطای TLS نام گواهی، تاریخ اعتبار و مرجع امضا را بررسی کنید.", "If the tunnel is active but no data arrives, check the destination service and protocol, then the host, token and both logs. Test UDP with the application itself. For TLS errors check the certificate name, validity and issuer.", "隧道运行但没有数据时，先检查目标服务和端口协议，再核对地址、令牌及两端日志。请用实际应用测试 UDP。TLS 报错时检查证书名称、有效期和签发机构。", "Если туннель активен, но данных нет, проверьте службу и протокол, затем адрес, токен и оба журнала. Проверьте UDP в самом приложении. При ошибке TLS проверьте имя, срок действия и издателя сертификата."],
+  cron:["ریستارت زمان‌بندی‌شده فقط سرویس فعال را بازراه‌اندازی می‌کند. در حالت لینک، بررسی خودکار هر دو دقیقه انجام می‌شود. برای تغییر تنظیمات از فرم ویرایش استفاده کنید. فایل خام فقط خواندنی است.", "Scheduled restarts apply to active services only. Network links are checked every two minutes. Use the edit form to make changes. The raw configuration is read-only.", "定时重启只作用于运行中的服务。网络链路每两分钟检查一次。原始配置只读，请通过编辑表单修改。", "По расписанию перезапускаются только активные службы. Сетевой канал проверяется каждые две минуты. Исходная конфигурация доступна только для чтения. Используйте форму редактирования."],
+  self:["در حالت خودامضا، ارتباط رمز می‌شود اما هویت سرور تأیید نمی‌شود.", "Self-signed mode encrypts traffic without verifying the server identity.", "自签名模式加密流量，但不验证服务器身份。", "С самоподписанным сертификатом трафик шифруется без проверки личности сервера."],
+  extras:["ورودی‌های محلی اختیاری", "Optional local listeners", "可选的本地监听", "Дополнительные локальные порты"],
+  off:["صفر یعنی خاموش. پروکسی‌های محلی فقط به پورت‌های مجاز روی 127.0.0.1 سمت مقابل دسترسی دارند.", "Zero disables a listener. Local proxies can reach only allowed service ports on remote 127.0.0.1.", "设为 0 可关闭。代理仅能访问对端 127.0.0.1 上允许的服务端口。", "Ноль отключает порт. Прокси доступны только разрешённые порты на 127.0.0.1 удалённого узла."],
+  client:["آغازکننده", "Client", "发起端", "Клиент"],
+  server:["پذیرنده", "Server", "接收端", "Сервер"],
+  forward:["ایران به خارج", "Iran → abroad", "伊朗 → 境外", "Иран → зарубежный узел"],
+  reverse:["خارج به ایران", "Abroad → Iran", "境外 → 伊朗", "Зарубежный узел → Иран"]
+};
+function WT(key){return wsLabel(...WS_TEXT[key])}
+function wsParagraphs(keys){return keys.map(k=>'<p>'+esc(WT(k))+'</p>').join('')}
+function wsBlock(title,...keys){return '<div style="overflow-wrap:anywhere"><h4>'+esc(WT(title))+'</h4>'+wsParagraphs(keys)+'</div>'}
+const WS_HELP=['pool','rev','ping','dns','proxy','local'];
+function wsHelpText(){return wsParagraphs(WS_HELP)}
+function wsAdvanced(){return wsBlock('advanced',...WS_HELP)}
+function wsDial(t){return t.ws?.direction==='forward'?'iran':'kharej'}
+function wsFields(w){
+ const L=wsLabel;
+ const select=(key,label,values,def)=>'<label class="f"><span>'+label+'</span><select name="ws_'+key+'">'+Object.entries(values).map(([v,text])=>'<option value="'+esc(v)+'"'+((w[key]??def)===v?' selected':'')+'>'+esc(text)+'</option>').join('')+'</select></label>';
+ const input=(key,label,def='',ph='')=>'<label class="f"><span>'+label+'</span><input class="ltr" name="ws_'+key+'" value="'+esc(String(w[key]??def))+'" placeholder="'+esc(ph)+'"'+(typeof def==='number'?' inputmode="numeric"':'')+'></label>';
+ const sw=(key,label)=>'<label class="sw"><span>'+label+'</span><input type="checkbox" name="ws_'+key+'"'+(w[key]?' checked':'')+'></label>';
+ return '<div class="esec" id="wsSec"><h3>WSTunnel</h3><div class="row">'+
+ select('direction',L('جهت اتصال','Direction','连接方向','Направление'),{reverse:'Reverse',forward:'Forward'},'reverse')+
+ select('scheme',L('روش انتقال','Transport','传输','Транспорт'),{wss:'WebSocket + TLS',https:'HTTP/2 + TLS',wts:'WebTransport · HTTP/3',ws:'WebSocket',http:'HTTP/2'},'wss')+
+ '</div><div class="hint" id="wsSide"></div><div id="wsSecure">'+
+ select('tls',L('گواهی','Certificate','证书','Сертификат'),{domain:"Let's Encrypt",profile:'TLS · PEM',mtls:'mTLS · PEM',self:L('خودامضا، بدون تأیید هویت سرور','Self-signed, unverified','自签名，未验证','Самоподписанный, без проверки')},'domain')+
+ '<div id="wsDomain">'+input('domain',L('دامنه گواهی','Certificate domain','证书域名','Домен сертификата'),'','edge.example.com')+'</div>'+
+ '<div class="warnbox" id="wsSelf">'+WT('self')+'</div>'+
+ '<div class="wsClient">'+input('sni',L('نام سرور TLS (اختیاری)','TLS server name (optional)',"TLS 服务器名（可选）","Имя сервера TLS (необязательно)"))+'<div id="wsCa">'+sw('custom_ca',L('اعتماد به ca.pem پروفایل','Use profile ca.pem as trust store',"信任配置中的 ca.pem","Доверять ca.pem из профиля"))+'</div></div></div>'+
+ '<div id="wsPlain" class="warnbox">'+sw('allow_plain',L('می‌پذیرم که این ارتباط TLS ندارد','Allow unencrypted transport','允许未加密连接','Разрешить без TLS'))+'</div>'+
+ '<div id="wsProfile">'+input('profile',L('نام پروفایل محلی','Local profile','本地配置','Локальный профиль'),'','office')+
+ '<div class="hint ltr" style="overflow-wrap:anywhere">/root/wstunnel-core/profiles/&lt;name&gt;/<br>cert.pem · key.pem · ca.pem · headers.txt · proxy.env</div></div>'+
+ select('bind',L('آدرس گوش دادن پورت‌های سرویس در ایران','Service bind address in Iran',"伊朗端服务监听地址","Адрес служб в Иране"),{'0.0.0.0':'0.0.0.0','127.0.0.1':'127.0.0.1','[::]':'[::]','[::1]':'[::1]'},'0.0.0.0')+
+ '<details><summary style="cursor:pointer;padding:12px 0">'+L('تنظیمات پیشرفته','Advanced settings','高级设置','Расширенные настройки')+'</summary>'+
+ '<div class="row">'+input('threads',L('تردها (۰ خودکار)','Threads (0 auto)',"线程数（0 自动）","Потоки (0 — авто)"),0)+select('level',L(...["سطح گزارش", "Log level", "日志级别", "Уровень журнала"]),Object.fromEntries(['INFO','WARN','ERROR','DEBUG','TRACE','OFF'].map(k=>[k,k])),'INFO')+'</div>'+
+ '<div class="wsWeb">'+input('ping',L(...["فاصلهٔ پینگ WebSocket (ثانیه)", "WebSocket ping (s)", "WebSocket 心跳间隔（秒）", "Интервал ping WebSocket (с)"]),30)+sw('mask',L(...["ماسک فریم WebSocket", "WebSocket masking", "WebSocket 帧掩码", "Маскирование WebSocket"]))+'</div>'+
+ '<div class="wsClient"><div class="row">'+input('pool',L(...["اتصال‌های آماده (Pool)", "Connection pool", "连接池大小", "Пул соединений"]),0)+input('retry',L(...["حداکثر تأخیر تلاش مجدد (ثانیه)", "Max backoff (s)", "最大重试延迟（秒）", "Макс. задержка повтора (с)"]),300)+'</div>'+
+ input('udp_timeout',L(...["مهلت بی‌کاری UDP (ثانیه)", "UDP timeout (s)", "UDP 空闲超时（秒）", "Тайм-аут UDP (с)"]),30)+'<div class="wsReverse">'+input('reverse_retry',L(...["سقف تأخیر تلاش معکوس (ثانیه)", "Reverse backoff (s)", "反向重试延迟上限（秒）", "Предел задержки Reverse (с)"]),1)+'</div>'+
+ sw('headers',L('خواندن هدرها از headers.txt','Read headers.txt',"读取 headers.txt","Читать headers.txt"))+'</div>'+
+ '<div class="wsServer"><div class="wsReverse">'+input('idle',L(...["مهلت بی‌کاری معکوس (ثانیه)", "Reverse idle timeout (s)", "反向空闲超时（秒）", "Тайм-аут простоя Reverse (с)"]),180)+'</div></div>'+
+ input('resolver',L(...["حل‌کنندهٔ DNS", "DNS resolver", "DNS 解析器", "Резолвер DNS"]),'','dns://1.1.1.1')+sw('prefer4',L(...["اولویت با IPv4", "Prefer IPv4", "优先 IPv4", "Предпочитать IPv4"]))+input('mark','SO_MARK',0)+
+ input('proxy',L(...["پروکسی HTTP", "HTTP proxy", "HTTP 代理", "HTTP-прокси"]),'','proxy.example.com:8080')+sw('proxy_auth',L('مشخصات پروکسی از proxy.env','Proxy credentials from proxy.env',"从 proxy.env 读取代理凭据","Данные прокси из proxy.env"))+
+ '<div class="wsForward wsExtras"><h4>'+WT('extras')+'</h4><div class="hint">'+WT('off')+'</div>'+
+ '<div class="row">'+input('socks','SOCKS5',0)+input('http_proxy_port','HTTP CONNECT',0)+'</div>'+input('unix',L(...["سوکت Unix به پورت TCP", "Unix socket → TCP", "Unix 套接字至 TCP 端口", "Сокет Unix → порт TCP"]),0)+sw('proxy_protocol','PROXY protocol v2')+'</div>'+
+ '<details style="overflow-wrap:anywhere"><summary>'+WT('advanced')+'</summary>'+wsHelpText()+'</details></details></div>';
+}
+function readWs(){
+ const w={};for(const el of $$('#wsSec [name]'))w[el.name.slice(3)]=el.type==='checkbox'?el.checked:el.value.trim();
+ if(w.direction!=='forward'||S.ff.role!=='iran')Object.assign(w,{socks:0,http_proxy_port:0,unix:0,proxy_protocol:false});
+ if(['ws','http'].includes(w.scheme))Object.assign(w,{tls:'self',domain:'',custom_ca:false,sni:''});
+ else{w.allow_plain=false;if(w.tls!=='domain')w.domain=''}
+ if(S.ff.role!==wsDial({ws:w}))Object.assign(w,{headers:false,custom_ca:false,sni:''});
+ if(w.tls==='self')w.custom_ca=false;
+ return w;
+}
+function wsSync(){
+ const w=readWs(),dial=wsDial({ws:w}),client=S.ff.role===dial,secure=!['ws','http'].includes(w.scheme);
+ S.ff.ws=w;
+ const show=(sel,yes)=>$$(sel).forEach(el=>el.classList.toggle('hidden',!yes));
+ show('#wsSecure',secure);show('#wsPlain',!secure);show('#wsDomain',w.tls==='domain');show('#wsSelf',w.tls==='self');show('#wsCa',w.tls!=='self');
+ show('.wsWeb',['ws','wss'].includes(w.scheme));show('.wsClient',client);show('.wsServer',!client);
+ show('.wsReverse',w.direction==='reverse');show('.wsExtras',w.direction==='forward'&&client);
+ show('#wsProfile',['profile','mtls'].includes(w.tls)||w.headers||w.proxy_auth||w.custom_ca);
+ show('#tokWrap',w.tls!=='mtls'||S.ff.mode==='gre');
+ $('#wsSide').textContent=WT(client?'client':'server')+' · '+WT(w.direction)+' · '+(w.scheme==='wts'?'TCP + UDP':'TCP');
+}
+
 function renderForm(){
   const e=S.form,edit=!!(e&&e.name),clone=!!(e&&e.clone_of);
   const f=e?{role:e.role,port:clone?'':e.port,local_domain:e.local_domain,remote_domain:e.remote_domain,gre_ip:e.gre_ip,peer_ip:e.peer_ip,mtu:e.mtu||1476,token:e.token,nodelay:e.nodelay,heartbeat:e.heartbeat,retry:e.retry||1,ipv6:e.ipv6,mode:e.mode||'gre',cdn_domain:e.cdn_domain||'',cdn_tls:e.mode==='cdn'?!!e.cdn_tls:true,services:(e.services||[]).map(s=>({port:s.port,type:s.type})),
@@ -11310,7 +11658,7 @@ function renderForm(){
       engine:'rathole',transport:'tcpmux',keepalive:75,channel_size:2048,mux_con:8,mux_version:1,conn_pool:8,aggressive:false,dial_timeout:10,edge_ip:'',remote_host:'',
       link:'gre',protocol:'tcp',tcp_mux:true,pool:8,gtransport:'tls',obfs:'',xsec:'reality',sni:'www.speedtest.net',fec:'',faketcp:false,mptcp:false,mptcp_ips:'',dns_domain:'',resolver:'udp:8.8.8.8:53',icmp_quiet:false};
   if(clone){f.peer_ip='';S.src=e;if(f.role==='iran')f.services=[]}else S.src=null;
-  S.ff=f;
+  f.ws=Object.assign({},e?.ws||{});S.ff=f;
   const el=$('#tab-form');
   el.innerHTML='<div class="form">'+
    '<h2>'+(edit?_L('ویرایش تانل <span class="ltr">')+esc(e.name)+'</span>':clone?_L('کلون از <span class="ltr">')+esc(e.clone_of)+'</span>':_L('ساخت تانل جدید'))+'</h2>'+
@@ -11339,6 +11687,7 @@ function renderForm(){
    _L('<label class="f" id="peerWrap"><span>IP داخلی سرور ایران</span><input class="ltr" name="peer_ip" placeholder="خودکار" value="')+esc(f.peer_ip)+_L('"><div class="hint">خالی بگذارید تا خودکار حساب شود.</div></label>')+
    '<label class="f" id="mtuWrapA"><span>MTU</span><input class="ltr" name="mtu" inputmode="numeric" value="'+esc(f.mtu)+'"></label></div>'+
    '<label class="f hidden" id="mtuWrapB"><span>MTU</span><input class="ltr" name="mtu2" inputmode="numeric" value="'+esc(f.mtu)+'"></label></div>'+
+   wsFields(f.ws)+
    _L('<div id="frpSec" class="esec"><h3>تنظیمات FRP</h3><div class="row">')+
    _L('<label class="f"><span>پروتکل (هر دو سرور یکی)</span><select name="protocol">')+['tcp','kcp','quic','websocket'].map(x=>'<option'+(x===(f.protocol||'tcp')?' selected':'')+'>'+x+'</option>').join('')+_L('</select><div class="hint">kcp و quic روی UDP هستند؛ برای لینک‌های پرافت.</div></label>')+
    _L('<label class="f fr-kh"><span>Pool count (اتصال‌های آماده)</span><input class="ltr" name="pool" inputmode="numeric" value="')+esc(f.pool)+'"></label></div>'+
@@ -11383,6 +11732,7 @@ function renderForm(){
    '<pre class="out hidden" id="createLog" style="margin-top:12px"></pre>'+
    '</form></div>';
   S.ff.engine=f.engine;
+  $('#wsSec').onchange=()=>{if(S.ff.engine==='wstunnel'){wsSync();setMode(S.ff.mode)}};
   setRole(f.role,edit);setEngine(f.engine,edit||clone);renderSvcs();
   $('#engSeg').onclick=ev=>{const b=ev.target.closest('button');if(!b||edit||clone)return;collect();setEngine(b.dataset.e,false)};
   $('[name=link]').onchange=()=>{linkHint(true);greHint()};
@@ -11424,6 +11774,7 @@ const CF_TLS=[443,2053,2083,2087,2096,8443],CF_HTTP=[80,8080,8880,2052,2082,2086
 const ENG={
   rathole:{label:'Rathole',modes:['gre'],dialer:'kharej',desc:_L('Rathole: خارج به ایران وصل می‌شود (معکوس). روی لینک GRE/IPIP/6to4.')},
   backhaul:{label:'Backhaul',modes:['gre','direct','cdn'],dialer:'kharej',desc:_L('Backhaul: خارج به ایران وصل می‌شود؛ tcp / tcpmux / ws / wss و CDN کلادفلر.')},
+  wstunnel:{label:'WSTunnel',modes:['direct','gre'],dialer:'kharej',desc:WT('match')},
   frp:{label:'FRP',modes:['gre','direct'],dialer:'kharej',desc:_L('FRP: خارج (frpc) به ایران (frps) وصل می‌شود؛ پروتکل tcp / kcp / quic / websocket.')},
   gost:{label:'Gost',modes:['gre','direct'],dialer:'iran',desc:_L('Gost: ایران به خارج وصل می‌شود (رله)؛ tls / mtls / ws / wss / grpc / kcp / quic …')},
   hysteria:{label:'Hysteria2',modes:['gre','direct'],dialer:'iran',desc:_L('Hysteria2: ایران به خارج وصل می‌شود؛ روی QUIC/UDP، مناسب لینک‌های پرافت.')},
@@ -11441,7 +11792,7 @@ function setEngine(e,locked){
   $$('#modeSeg button').forEach(b=>b.classList.toggle('hidden',modes.indexOf(b.dataset.m)<0));
   $('#bhSec').classList.toggle('hidden',!bh);$('#rhTitle').textContent=bh?_L('تنظیمات عمومی'):_L('تنظیمات rathole');
   $('#commonSec').classList.toggle('hidden',gen);
-  [['frp','#frpSec'],['gost','#gostSec'],['hysteria','#hySec'],['xray','#xrSec'],['dnstt','#dnsSec'],['icmp','#icmpSec']].forEach(x=>$(x[1]).classList.toggle('hidden',e!==x[0]));
+  [['wstunnel','#wsSec'],['frp','#frpSec'],['gost','#gostSec'],['hysteria','#hySec'],['xray','#xrSec'],['dnstt','#dnsSec'],['icmp','#icmpSec']].forEach(x=>$(x[1]).classList.toggle('hidden',e!==x[0]));
   $$('.fr-ir').forEach(x=>x.classList.toggle('hidden',!ir));
   $$('.fr-kh').forEach(x=>x.classList.toggle('hidden',ir));
   $('#tokWrap').classList.toggle('hidden',!!E.notoken);
@@ -11477,13 +11828,14 @@ function setMode(m){
   $('#cdnTlsWrap').classList.toggle('hidden',bh);
   $$('#modeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.m===m));
   $('#cdnSec').classList.toggle('hidden',!cdn);$('#greSec').classList.toggle('hidden',cdn||direct);
-  const E=ENG[S.ff.engine]||ENG.rathole,dialSide=S.ff.role===E.dialer,otherName=ir?_L('خارج'):_L('ایران');
+  if(S.ff.engine==='wstunnel')wsSync();
+  const E=ENG[S.ff.engine]||ENG.rathole,dialer=S.ff.engine==='wstunnel'?wsDial(S.ff):E.dialer,dialSide=S.ff.role===dialer,otherName=ir?_L('خارج'):_L('ایران');
   $('#directSec').classList.toggle('hidden',!direct);$('#rhWrap').classList.toggle('hidden',!dialSide);
   $('#lRh').textContent=_L('آدرس سرور ')+otherName+_L(' (دامنه یا IP)');
   $('#rhHint').textContent=S.ff.engine==='iptables'?_L('پورت‌های سرویس روی این سرور به همین آدرس فوروارد می‌شوند.'):(bh?_L('برای عبور از کلادفلر با ws/wss، دامنه‌ی پروکسی‌شده را وارد کنید.'):'');
   $('#directHint').textContent=dialSide?'':_L('این سرور روی همه آدرس‌ها روی پورت تانل گوش می‌دهد و سرور ')+otherName+_L(' به آن وصل می‌شود؛ پورت تانل را در فایروال باز کنید.');
-  $('#v6Wrap').classList.toggle('hidden',!(ir&&(!bh||direct||cdn)));
-  if(direct){$('#modeHint').textContent=_L('اتصال مستقیم: سرور ')+(E.dialer==='iran'?_L('ایران مستقیم به خارج'):_L('خارج مستقیم به ایران'))+_L(' وصل می‌شود؛ لینک شبکه ساخته نمی‌شود.');
+  $('#v6Wrap').classList.toggle('hidden',S.ff.engine==='wstunnel'||!(ir&&(!bh||direct||cdn)));
+  if(direct){$('#modeHint').textContent=_L('اتصال مستقیم: سرور ')+(dialer==='iran'?_L('ایران مستقیم به خارج'):_L('خارج مستقیم به ایران'))+_L(' وصل می‌شود؛ لینک شبکه ساخته نمی‌شود.');
     return}
   $('#modeHint').textContent=cdn?(bh?_L('Backhaul از طریق کلادفلر: سرور خارج با WebSocket (پیشنهادی wssmux) به دامنه کلادفلر وصل می‌شود؛ لینک شبکه ساخته نمی‌شود و IP سرور ایران پشت کلادفلر مخفی می‌ماند.'):_L('CDN قدیمی rathole (فقط ویرایش). برای تانل جدید از Backhaul استفاده کنید.')):_L('تانل داخل GRE بین دو سرور ساخته می‌شود.');
   const ports=tls?CF_TLS:CF_HTTP;
@@ -11565,8 +11917,13 @@ function validateForm(){
   const f=S.ff,clone=!!S.src,cdn=f.mode==='cdn';let ok=true;
   const need=(n,m)=>{if(ok&&!String(f[n]||'').trim()){fieldErr(n,m);ok=false}};
   need('port',_L('پورت تانل را وارد کنید'));
-  const E=ENG[f.engine]||ENG.rathole;
-  if(f.mode==='direct'){if(f.role===E.dialer)need('remote_host',_L('آدرس سرور ')+(f.role==='iran'?_L('خارج'):_L('ایران'))+_L(' را وارد کنید'))}
+  const E=ENG[f.engine]||ENG.rathole,dialer=f.engine==='wstunnel'?wsDial(f):E.dialer;
+  if(f.engine==='wstunnel'){
+    if(f.ws.tls==='domain'&&!f.ws.domain){fieldErr('ws_domain',wsLabel('دامنه گواهی لازم است','Certificate domain required',"请输入证书域名","Укажите домен сертификата"));return false}
+    if(['ws','http'].includes(f.ws.scheme)&&!f.ws.allow_plain){fieldErr('ws_allow_plain',wsLabel('بدون TLS را تأیید کنید','Confirm plaintext',"请确认使用未加密连接","Подтвердите соединение без TLS"));return false}
+    if(f.ws.tls==='mtls'&&f.mode==='direct'&&!f.token)f.token=randTok();
+  }
+  if(f.mode==='direct'){if(f.role===dialer)need('remote_host',_L('آدرس سرور ')+(f.role==='iran'?_L('خارج'):_L('ایران'))+_L(' را وارد کنید'))}
   else if(cdn)need('cdn_domain',_L('دامنه CDN را وارد کنید'));
   else{need('local_domain',_L('دامنه همین سرور را وارد کنید'));need('remote_domain',_L('دامنه سرور مقابل را وارد کنید'));need('gre_ip',_L('IP داخلی را وارد کنید'))}
   if(!E.notoken)need('token',_L('توکن را وارد کنید'));
@@ -11578,7 +11935,7 @@ function validateForm(){
     const s=S.src;
     if(String(f.port)===String(s.port)){fieldErr('port',_L('پورت تانل کلون باید با ')+s.port+_L(' فرق کند'));ok=false}
     else if(cdn&&s.mode==='cdn'&&f.cdn_domain.toLowerCase()===String(s.cdn_domain).toLowerCase()){fieldErr('cdn_domain',_L('دامنه CDN را تغییر دهید'));ok=false}
-    else if(f.mode==='direct'&&s.mode==='direct'&&f.role===E.dialer&&f.remote_host.toLowerCase()===String(s.remote_host).toLowerCase()){fieldErr('remote_host',_L('آدرس سرور ایران را تغییر دهید'));ok=false}
+    else if(f.mode==='direct'&&s.mode==='direct'&&f.role===dialer&&f.remote_host.toLowerCase()===String(s.remote_host).toLowerCase()){fieldErr('remote_host',_L('آدرس سرور ایران را تغییر دهید'));ok=false}
     else if(f.mode==='gre'&&s.mode==='gre'&&f.remote_domain.toLowerCase()===String(s.remote_domain).toLowerCase()){fieldErr('remote_domain',_L('دامنه سرور مقابل را تغییر دهید'));ok=false}
     else if(f.mode==='gre'&&s.mode==='gre'&&calc30(f.gre_ip)&&calc30(s.gre_ip)&&calc30(f.gre_ip).net===calc30(s.gre_ip).net){fieldErr('gre_ip',_L('IP داخلی را به یک شبکه جدید تغییر دهید (دکمه «پیشنهاد»)'));ok=false}
   }
@@ -11593,6 +11950,7 @@ function collect(){
     conn_pool:f.conn_pool.value.trim(),aggressive:f.aggressive.checked,dial_timeout:f.dial_timeout.value.trim(),edge_ip:f.edge_ip.value.trim(),remote_host:f.remote_host.value.trim(),
     link:f.link.value,protocol:f.protocol.value,tcp_mux:f.tcp_mux.checked,pool:f.pool.value.trim(),gtransport:f.gtransport.value,obfs:f.obfs.value.trim(),xsec:f.xsec.value,sni:f.sni.value.trim(),fec:f.fec.value,faketcp:f.faketcp.checked,mptcp:f.mptcp.checked,mptcp_ips:f.mptcp_ips.value.trim(),
     dns_domain:f.dns_domain.value.trim().toLowerCase(),resolver:f.resolver.value.trim(),icmp_quiet:f.icmp_quiet.checked});
+  if(S.ff.engine==='wstunnel')S.ff.ws=readWs();
   if(S.ff.engine==='gost')S.ff.transport=S.ff.gtransport;
   else if(!['backhaul','rathole'].includes(S.ff.engine))S.ff.transport=S.form?.transport||'tls';
   if(ir)f.mtu.value=S.ff.mtu;else f.mtu2.value=S.ff.mtu;
@@ -11666,7 +12024,7 @@ async function renderCore(){
   $('#raBtn').onclick=restartGroup;paintGroup();
 }
 
-const CORE_FILES={frp:_L('frp_X_linux_amd64.tar.gz (شامل frps و frpc)'),gost:'gost_3.x_linux_amd64.tar.gz',hysteria:'hysteria-linux-amd64',xray:'Xray-linux-64.zip',dnstt:'dnstt-linux-amd64.tar.gz',icmp:'pingtunnel-linux-amd64.tar.gz',amneziawg:'amneziawg-linux-amd64.tar.gz',udpspeeder:'udpspeeder-linux-amd64.tar.gz',phantun:'phantun-linux-amd64.zip'};
+const CORE_FILES={wstunnel:'WSTunnel 11.1.0 · Linux amd64 / arm64 · SHA-256',frp:_L('frp_X_linux_amd64.tar.gz (شامل frps و frpc)'),gost:'gost_3.x_linux_amd64.tar.gz',hysteria:'hysteria-linux-amd64',xray:'Xray-linux-64.zip',dnstt:'dnstt-linux-amd64.tar.gz',icmp:'pingtunnel-linux-amd64.tar.gz',amneziawg:'amneziawg-linux-amd64.tar.gz',udpspeeder:'udpspeeder-linux-amd64.tar.gz',phantun:'phantun-linux-amd64.zip'};
 async function renderGenCores(){
   const box=$('#genCores');if(!box)return;let c;
   try{c=await api('cores')}catch(e){box.textContent=e.message;return}
@@ -11675,7 +12033,7 @@ async function renderGenCores(){
     return '<div class="card" style="margin-bottom:10px" data-eng="'+k+'"><h4>'+esc(x.label)+_L('</h4><dl class="kv"><dt>وضعیت</dt><dd style="color:')+(x.installed?'var(--ok)':'var(--bad)')+'">'+(x.installed?_L('نصب شده'):(x.have.length?_L('ناقص (')+esc(x.have.join(', '))+')':_L('نصب نیست')))+'</dd>'+
       _L('<dt>نسخه</dt><dd class="ltr">')+esc(x.version||'-')+_L('</dd><dt>پوشه</dt><dd class="ltr">')+esc(x.dir)+'</dd></dl>'+
       _L('<div class="hint" style="margin:6px 0">فایل: <span class="ltr">')+esc(CORE_FILES[k]||'')+_L('</span> (یا arm64)</div>')+
-      _L('<div class="inline"><input type="file" class="gcFile"><button class="btn p" data-gc="up">آپلود</button><button class="btn" data-gc="dl">دانلود از مخزن NETIFAY</button></div></div>').replace(/<\/div>$/,'')+coreDelBtn(x.installed||(x.have&&x.have.length),k)+'</div>'}).join('');
+      _L('<div class="inline"><input type="file" class="gcFile"><button class="btn p" data-gc="up">آپلود</button><button class="btn" data-gc="dl">')+(k==='wstunnel'?wsLabel('دانلود رسمی WSTunnel','Official WSTunnel download',"下载官方 WSTunnel","Скачать WSTunnel из официального источника"):_L('دانلود از مخزن NETIFAY'))+'</button></div></div>'.replace(/<\/div>$/,'')+coreDelBtn(x.installed||(x.have&&x.have.length),k)+'</div>'}).join('');
   box.onclick=e=>{const b=e.target.closest('[data-gc]');if(!b)return;const card=b.closest('[data-eng]'),eng=card.dataset.eng;
     if(b.dataset.gc==='dl')return busy(b,async()=>{const d=await api('gen_core_download',{engine:eng});toast(eng+_L(' نصب شد: ')+(d.version||''),'ok');renderGenCores()});
     const f=$('.gcFile',card).files[0];if(!f){toast(_L('فایلی انتخاب نشده'),'err');return}
@@ -12014,12 +12372,12 @@ async function runAudit(){
 }
 
 function renderGuide(){
-  const el=$('#tab-guide');if(el.dataset.done)return;el.dataset.done=1;
+  const el=$('#tab-guide');if(el.dataset.done===LANG)return;el.dataset.done=LANG;
   const sec=(id,title,body,open)=>'<details id="'+id+'"'+(open?' open':'')+'><summary>'+title+ic('chevDown','chev')+'</summary><div class="gb">'+body+'</div></details>';
   const eng=(id,title,o)=>sec(id,ic('layers')+' '+title,
     '<p>'+o.what+_L('</p><table><tr><th>جهت اتصال</th><td>')+o.dir+_L('</td></tr><tr><th>حالت‌ها</th><td>')+o.modes+_L('</td></tr><tr><th>ترنسپورت / پروتکل</th><td>')+o.tr+'</td></tr><tr><th>UDP</th><td>'+o.udp+_L('</td></tr><tr><th>پورت باز لازم</th><td>')+o.ports+'</td></tr></table>'+
     _L('<h4>مزایا</h4><ul>')+o.pros.map(x=>'<li>'+x+'</li>').join('')+_L('</ul><h4>معایب / محدودیت‌ها</h4><ul>')+o.cons.map(x=>'<li>'+x+'</li>').join('')+'</ul>'+
-    _L('<h4>کی استفاده کنیم</h4><p>')+o.when+_L('</p><h4>نکات تنظیم</h4><ul>')+o.tips.map(x=>'<li>'+x+'</li>').join('')+'</ul>');
+    _L('<h4>کی استفاده کنیم</h4><p>')+o.when+_L('</p><h4>نکات تنظیم</h4><ul>')+o.tips.map(x=>'<li>'+x+'</li>').join('')+'</ul>'+(o.extra||''));
   el.innerHTML=_L('<div class="form guide"><h2>راهنمای کامل NETIFAY</h2>')+
   sec('g-basics',ic('book')+_L(' مفاهیم پایه'),
    _L('<ul><li><b>سرور ایران:</b> کاربران به این سرور وصل می‌شوند؛ «پورت‌های سرویس» (مثلا 2070، 8443) روی این سرور باز می‌شوند.</li>')+
@@ -12035,6 +12393,7 @@ function renderGuide(){
    _L('tcpmux همه کاربران را روی چند کانکشن ثابت بین دو سرور می‌برد؛ برای هر کاربر کانکشن تازه ساخته نمی‌شود، پس با کاربر زیاد هم پایدار و کم‌تاخیر می‌ماند و الگوی ترافیک کمتر جلب توجه می‌کند. (اگر سرویس UDP دارید، برای آن پورت‌ها یک تانل جدا با Backhaul ترنسپورت tcp یا Rathole بسازید.) ترنسپورت را روی هر دو سرور <b>tcpmux</b> بگذارید و Connection pool سمت خارج را برای کاربر زیاد 16 تا 32 کنید. اگر دیتاسنتر GRE را بسته بود، همان Backhaul را روی IPIP یا 6to4 بسازید. برای شرایط خاص جدول زیر را ببینید.')+'</div>'+
    _L('<table><tr><th>شرایط شما</th><th>پیشنهاد</th></tr>')+
    _L('<tr><td>شروع کار، پایدار و ساده</td><td>Backhaul (tcpmux) روی لینک GRE</td></tr><tr><td>سرور ضعیف (رم/CPU کم) و تعداد کاربر کم</td><td>Rathole روی لینک GRE (سبک‌ترین)</td></tr>')+
+   '<tr><td>'+WT('dir')+'</td><td>WSTunnel · WSS / HTTP/2 / WebTransport</td></tr>'+
    _L('<tr><td>کاربر و کانکشن خیلی زیاد</td><td>Backhaul با tcpmux یا FRP با tcpMux</td></tr>')+
    _L('<tr><td>دیتاسنتر GRE را بسته</td><td>همان موتور روی لینک IPIP یا 6to4، یا حالت مستقیم</td></tr>')+_L("<tr><td>لینک بین دو سرور شناسایی یا مختل می‌شود (GRE/IPIP رمز ندارند)</td><td>همان موتور روی لینک <b>AmneziaWG</b> (رمزنگاری‌شده و مبهم)</td></tr>")+
    _L('<tr><td>می‌خواهید IP سرور ایران مخفی بماند / عبور از CDN</td><td>Backhaul حالت CDN کلادفلر با wssmux</td></tr>')+
@@ -12055,6 +12414,9 @@ function renderGuide(){
     cons:[_L('تنظیمات بیشتر؛ ترنسپورت و mux_version باید دو طرف یکی باشد'),_L('UDP فقط روی tcp')],
     when:_L('گزینه پیشنهادی برای بیشتر سرورها (با tcpmux)؛ همچنین برای کاربر زیاد یا CDN / مخفی کردن IP ایران.'),
     tips:[_L('برای لینک/مستقیم: tcpmux. برای CDN: wssmux.'),_L('در CDN، Heartbeat سمت ایران زیر 80 ثانیه.'),_L('Connection pool سمت خارج را برای کاربر زیاد 16 تا 32 کنید.')]})+
+  eng('g-wstunnel','WSTunnel',{what:WT('what'),dir:WT('dir'),modes:'Direct, GRE, IPIP, SIT, AmneziaWG',tr:'WS, WSS, HTTP/2, WebTransport',udp:'TCP + UDP',ports:WT('ports'),
+    pros:['TLS, mTLS, IPv6, Unix, SOCKS5, HTTP CONNECT'],cons:[WT('self'),WT('wts')],when:WT('when'),tips:[WT('install'),WT('match')],
+    extra:wsBlock('example','iran','abroad','link')+wsBlock('transport','web','wts')+wsBlock('cert','domain','pem','ca')+wsAdvanced()+wsBlock('trouble','test','cron')})+
   eng('g-frp','FRP',{what:_L('یکی از قدیمی‌ترین و پرکاربردترین ابزارهای تانل معکوس (frps روی ایران، frpc روی خارج).'),dir:_L('خارج (frpc) ← ایران (frps)'),modes:_L('لینک شبکه، مستقیم'),tr:_L('tcp، kcp، quic، websocket'),udp:_L('<span class="tag-ok">دارد</span>'),ports:_L('ایران: پورت تانل (برای kcp/quic به صورت UDP)'),
     pros:[_L('بسیار پخته و پایدار'),_L('tcpMux و Pool اتصال‌های آماده'),_L('kcp و quic برای لینک‌های پرافت')],
     cons:[_L('پورت‌های سرویس فقط وقتی باز می‌شوند که frpc وصل باشد'),_L('سربار کمی بیشتر از rathole')],

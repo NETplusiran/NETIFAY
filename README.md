@@ -3,7 +3,7 @@
 # NETIFAY
 
 
-پنل تانل نتیفای ، پنل وب ساخت و مدیریت تانل بین سرور داخلی (ایران) و خارج — ۹ موتور تانل، لینک GRE / IPIP / 6to4 / AmneziaWG، کلاینت V2Ray / OpenVPN / WireGuard، سایت و گواهی SSL، بکاپ و راهنمای کامل داخل پنل. یک فایل پایتون، بدون پکیج اضافه.
+پنل تانل نتیفای ، پنل وب ساخت و مدیریت تانل بین سرور داخلی (ایران) و خارج — ۱۰ موتور تانل، لینک GRE / IPIP / 6to4 / AmneziaWG، کلاینت V2Ray / OpenVPN / WireGuard، سایت و گواهی SSL، بکاپ و راهنمای کامل داخل پنل. یک فایل پایتون، بدون پکیج اضافه.
 
 **زبان‌ها:** فارسی · English · 中文 · Русский — [English](#english) · [中文](#中文) · [Русский](#русский)
 
@@ -39,6 +39,7 @@ netifay
 | موتور | جهت اتصال | حالت‌ها | مناسب برای |
 |---|---|---|---|
 | **Backhaul** (پیشنهادی، tcpmux) | خارج ← ایران | لینک، مستقیم، CDN کلادفلر | بیشتر سرورها، کاربر زیاد، پنهان کردن IP پشت CDN |
+| **WSTunnel** | هر دو جهت | لینک، مستقیم | WebSocket، HTTP/2 و WebTransport |
 | **Rathole** | خارج ← ایران | لینک | سرور ضعیف، سبک‌ترین |
 | **FRP** | خارج ← ایران | لینک، مستقیم | پایداری، kcp/quic برای خط پرافت |
 | **Gost** | ایران ← خارج | لینک، مستقیم | ترنسپورت‌های متنوع (tls / grpc / ws / ...) |
@@ -49,6 +50,22 @@ netifay
 | **تانل ICMP** (pingtunnel) | ایران ← خارج | مستقیم | اضطراری، وقتی فقط پینگ باز است |
 
 **نوع لینک شبکه:** GRE · IPIP · 6to4 · **AmneziaWG** (وایرگارد رمزنگاری‌شده و مبهم که DPI تشخیصش نمی‌دهد). لینک بر اساس دامنه ساخته می‌شود و با عوض شدن IP خودکار به‌روز می‌شود.
+
+### WSTunnel
+
+[Linux AMD64](cores/wstunnel-linux-amd64.tar.gz) · [Linux ARM64](cores/wstunnel-linux-arm64.tar.gz) · [SHA-256](cores/SHA256SUMS.txt)
+
+پنل ابتدا از پوشهٔ cores همین مخزن دانلود می‌کند. در صورت در دسترس نبودن فایل، نسخهٔ رسمی را دریافت می‌کند. اگر هش فایل مطابقت نداشته باشد نصب متوقف می‌شود.
+
+در بخش هسته‌ها روی هر دو سرور، [WSTunnel](https://github.com/erebe/wstunnel) را دانلود کنید یا آرشیو لینوکس متناسب با معماری سرور را وارد کنید. دانلود خودکار نسخهٔ 11.1.0 برای amd64 و arm64 با بررسی SHA-256 انجام می‌شود.
+
+در ساخت تانل روی هر دو سرور جهت، روش انتقال، توکن، پورت ارتباط و فهرست سرویس‌ها را هماهنگ کنید. در Forward ایران به خارج وصل می‌شود و در Reverse خارج به ایران. در هر دو حالت پورت‌های سرویس در ایران به همان پورت‌ها روی 127.0.0.1 خارج متصل می‌شوند. آدرس سرور مقابل را روی سمت آغازکننده وارد کنید. برای WebTransport دسترسی UDP را هم بررسی کنید.
+
+برای WSS یا HTTPS دامنهٔ گواهی سرور را وارد کنید. حالت دامنه از فایل‌های موجود در `/etc/letsencrypt/live/<domain>/` استفاده می‌کند. در حالت خودامضا هویت سرور بررسی نمی‌شود. WS و HTTP بدون رمزنگاری هستند.
+
+فایل‌های پروفایل در `/root/wstunnel-core/profiles/<name>/` قرار می‌گیرند. برای گواهی اختصاصی روی سرور و برای mTLS در هر دو سمت، `cert.pem` و `key.pem` قرار دهید. سرور mTLS به `ca.pem` برای اعتبارسنجی کلاینت‌ها نیاز دارد و همهٔ گواهی‌های معتبر آن مرجع را می‌پذیرد. از مرجع اختصاصی استفاده کنید. برای اعتماد به مرجع خصوصی، روی کلاینت هم `ca.pem` لازم است. در صورت فعال‌سازی، هدرها از `headers.txt` و اطلاعات پراکسی از `proxy.env` خوانده می‌شوند. دسترسی فایل‌های محرمانه را به root محدود کنید. فایل‌های پروفایل را جداگانه پشتیبان بگیرید و پیش از بازیابی روی سرور مقصد قرار دهید.
+
+در Forward گزینه‌های محلی SOCKS5 و HTTP CONNECT تنها روی لوپ‌بک ایران فعال می‌شوند و مقصد به سرویس‌های مجاز خارج محدود است. سوکت Unix به یکی از پورت‌های TCP تعریف‌شده وصل می‌شود.
 
 ## امکانات
 
@@ -95,7 +112,7 @@ Run it on **both servers** as root. Afterwards open the menu with `netifay` (1 i
 
 Requirements: Ubuntu 20.04+ (other apt-based Debian systems should work but are less tested), root, Python 3.8+. MPTCP and the "whole service exit" client mode need kernel 5.6+ with cgroup v2 (Ubuntu 22.04+).
 
-**Engines:** Backhaul (recommended, tcpmux; also Cloudflare CDN mode) · Rathole · FRP · Gost · Hysteria2 (+FEC via UDPspeeder, +Fake TCP via Phantun) · Xray Reverse (VLESS + REALITY, +MPTCP) · iptables · DNS tunnel (dnstt) · ICMP tunnel (pingtunnel).
+**Engines:** Backhaul (recommended, tcpmux; also Cloudflare CDN mode) · WSTunnel · Rathole · FRP · Gost · Hysteria2 (+FEC via UDPspeeder, +Fake TCP via Phantun) · Xray Reverse (VLESS + REALITY, +MPTCP) · iptables · DNS tunnel (dnstt) · ICMP tunnel (pingtunnel).
 **Network links:** GRE / IPIP / 6to4 / AmneziaWG (encrypted and obfuscated), built from domains and updated automatically when an IP changes.
 
 **Features**
@@ -127,7 +144,7 @@ Requirements: Ubuntu 20.04+ (other apt-based Debian systems should work but are 
 bash <(curl -fsSL https://raw.githubusercontent.com/NETplusiran/NETIFAY/main/install.sh)
 ```
 
-之后用 `netifay` 打开菜单。支持 Backhaul（推荐）、Rathole、FRP、Gost、Hysteria2（FEC / Fake TCP）、Xray Reverse（VLESS + REALITY）、iptables、DNS 隧道和 ICMP 隧道；链路类型 GRE / IPIP / 6to4 / AmneziaWG。还提供客户端（V2Ray / OpenVPN / WireGuard）、SSL 与伪装站点、面板的有效证书（直连或 Cloudflare CDN）、备份与恢复以及完整的面板内指南。界面支持中文。安装后请立即开启 HTTPS（菜单选项 8）。
+之后用 `netifay` 打开菜单。支持 Backhaul（推荐）、WSTunnel、Rathole、FRP、Gost、Hysteria2（FEC / Fake TCP）、Xray Reverse（VLESS + REALITY）、iptables、DNS 隧道和 ICMP 隧道；链路类型 GRE / IPIP / 6to4 / AmneziaWG。还提供客户端（V2Ray / OpenVPN / WireGuard）、SSL 与伪装站点、面板的有效证书（直连或 Cloudflare CDN）、备份与恢复以及完整的面板内指南。界面支持中文。安装后请立即开启 HTTPS（菜单选项 8）。
 
 ## Русский
 
@@ -137,7 +154,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/NETplusiran/NETIFAY/main/ins
 bash <(curl -fsSL https://raw.githubusercontent.com/NETplusiran/NETIFAY/main/install.sh)
 ```
 
-Затем откройте меню командой `netifay`. Движки: Backhaul (рекомендуется), Rathole, FRP, Gost, Hysteria2 (FEC / Fake TCP), Xray Reverse (VLESS + REALITY), iptables, DNS- и ICMP-туннели; линки GRE / IPIP / 6to4 / AmneziaWG. Также есть клиент (V2Ray / OpenVPN / WireGuard), SSL и сайт-прикрытие, действительный сертификат для самой панели (напрямую или через Cloudflare CDN), резервное копирование и полное руководство в панели. Интерфейс на русском языке. Сразу после установки включите HTTPS (пункт меню 8).
+Затем откройте меню командой `netifay`. Движки: Backhaul (рекомендуется), WSTunnel, Rathole, FRP, Gost, Hysteria2 (FEC / Fake TCP), Xray Reverse (VLESS + REALITY), iptables, DNS- и ICMP-туннели; линки GRE / IPIP / 6to4 / AmneziaWG. Также есть клиент (V2Ray / OpenVPN / WireGuard), SSL и сайт-прикрытие, действительный сертификат для самой панели (напрямую или через Cloudflare CDN), резервное копирование и полное руководство в панели. Интерфейс на русском языке. Сразу после установки включите HTTPS (пункт меню 8).
 
 ---
 
