@@ -89,6 +89,22 @@ jobs:
           cd ..
           printf '%s\n' "${ok[@]}" >> ok.txt; printf '%s\n' "${fail[@]}" >> fail.txt
 
+      - name: Verify C-Tunnel offline archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd out
+          for arch in amd64 arm64 armv7; do
+            file="ctunnel-offline-${arch}.zip"
+            gh release download v2.2.0 -R CIAUB/C-Tunnel -p "$file" -O "$file"
+          done
+          sha256sum --check <<'CT_HASHES'
+          532fadea8b6ff53a3d627bac886fd1ba82e358c0c5722f66aa2066bb3b8c7033  ctunnel-offline-amd64.zip
+          478d4ab638944a80291a2490b1baefc2b737ae680148761b2231e9e97f02c3fa  ctunnel-offline-arm64.zip
+          38d0aaeed01e1a37ec1a7813c51207c9199d3daa3cda440f636d6a2804604868  ctunnel-offline-armv7.zip
+          CT_HASHES
+          echo "C-Tunnel 2.2.0 (AGPL-3.0) source https://github.com/CIAUB/C-Tunnel/tree/v2.2.0" >> ../ok.txt
+
       - name: Versions and checksums
         shell: bash
         run: |

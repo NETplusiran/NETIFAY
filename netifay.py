@@ -43,7 +43,7 @@ import urllib.request
 import fcntl
 import shlex
 
-VERSION = "3.2.2"
+VERSION = "3.3.0"
 START_CHECK_DELAY = 2
 CORE_DIR = os.environ.get("RATHOLE_DIR", "/root/rathole-core")
 SERVICE_DIR = os.environ.get("RATHOLE_SERVICE_DIR", "/etc/systemd/system")
@@ -646,6 +646,7 @@ def awg_ready():
 
 def need_addons(t):
     """Add-on cores a tunnel needs (AmneziaWG link, FEC, Fake TCP)."""
+    ct_preflight(t)
     if t.get("mode") == "gre" and t.get("link") == "awg" and not awg_ready():
         raise ApiError("لینک AmneziaWG به هسته AmneziaWG نیاز دارد؛ از تب «هسته» نصبش کنید (روی هر دو سرور)")
     if t.get("fec") and not os.access(gen_bin("udpspeeder"), os.X_OK):
@@ -2245,11 +2246,12 @@ def _subnet_inventory(names):
 
 
 def _check_subnet(t, inventory=None, *, replacing=None):
-    if t.get("mode") != "gre":
+    native_ct = t.get("engine") == "ctunnel" and t.get("ct",{}).get("method") in CT_KERNEL
+    if t.get("mode") != "gre" and not native_ct:
         return
     name = replacing or t["name"]
     my_net = net30(t["gre_ip"])
-    my_dev = link_dev(name, t.get("link", "gre"))
+    my_dev = "ct-"+ct_name(t) if native_ct else link_dev(name, t.get("link", "gre"))
     owners, networks = inventory if inventory is not None else _subnet_inventory(list_names())
     # All internal allocations are /30. Overlap is equivalent to equality.
     for other, ip in owners.get(my_net, {}).items():
@@ -2411,11 +2413,18 @@ def _listener_ports(t):
         out.append((awg_port(t["port"]), "udp", "AmneziaWG"))
     for lp in (t.get("layer_ports") or []):
         out.append((int(lp), "udp", "لایه FEC/FakeTCP"))
+    if eng == "ctunnel":
+        if not t.get("ct"):
+            return out + [(t["port"], proto, "C-Tunnel") for proto in ("tcp","udp")]
+        method = t["ct"]["method"]
+        if method == "vxlan" or ct_listener(t) == t["role"]:
+            out.append((t["port"], "tcp" if method in CT_TCP else "udp", "C-Tunnel"))
+        return out
     if eng == "wstunnel" and not t.get("ws"):
         if t.get("damaged"):
             return out + [(t["port"], proto, "WSTunnel") for proto in ("tcp","udp")]
         raise ApiError("WSTunnel: تنظیمات ناقص است")
-    listener = ws_listener(t) if eng == "wstunnel" else GEN[eng]["listener"] if eng in GEN else "iran"
+    listener = ct_listener(t) if eng == "ctunnel" else ws_listener(t) if eng == "wstunnel" else GEN[eng]["listener"] if eng in GEN else "iran"
     if eng == "wstunnel" and t["role"] == "iran":
         for key in ("socks", "http_proxy_port"):
             if t["ws"][key]:
@@ -2438,7 +2447,7 @@ def _listener_ports(t):
     return out
 
 
-ENGINE_PROCS = ("wstunnel", "rathole", "backhaul", "frps", "frpc", "gost", "hysteria", "xray", "dnstt-server", "dnstt-client",
+ENGINE_PROCS = ("ctunnel-engine", "wstunnel", "rathole", "backhaul", "frps", "frpc", "gost", "hysteria", "xray", "dnstt-server", "dnstt-client",
                 "pingtunnel", "speederv2", "phantun_client", "phantun_server", "amneziawg-go")
 
 
@@ -2451,6 +2460,18 @@ def _resolve_cached(host, cache):
 def same_pair_link(t, o, cache):
     """True if t and o build the same kind of kernel tunnel to the same peer.
     Linux allows only one GRE / IPIP / SIT tunnel (without key) per local+remote pair."""
+    if ct_native(t) and ct_native(o):
+        a,b = t["ct"],o["ct"]
+        if a["method"] == b["method"] == "xgre-ip" and (a["id"]-b["id"]) % 254 == 0:
+            return True
+        if (a["local"],a["remote"]) != (b["local"],b["remote"]):
+            return False
+        keyed = ("gre","xgre","xgre-ip")
+        if (a["method"] in keyed and b["method"] in keyed) or a["method"] == b["method"] == "ip6gre":
+            return max(a["id"],b["id"]) < min(a["id"]+a["lanes"],b["id"]+b["lanes"])
+        if a["method"] == b["method"] == "vxlan":
+            return a["id"] == b["id"]
+        return a["method"] == b["method"]
     if t.get("mode") != "gre" or o.get("mode") != "gre":
         return False
     if (t.get("link") or "gre") != (o.get("link") or "gre"):
@@ -2505,6 +2526,8 @@ def check_conflicts(t, replacing=None):
         for port, proto, kind in _listener_ports(o):
             taken[(port, proto)] = (other, kind)
         if same_pair_link(t, o, cache):
+            if ct_native(t):
+                raise ApiError("C-Tunnel: تداخل شناسه یا مسیر با " + other)
             lk = LINK_LABEL.get(t.get("link") or "gre", "GRE")
             raise ApiError("بین این سرور و %s قبلا یک لینک %s ساخته شده (تانل %s). لینوکس فقط یک لینک %s بین دو سرور مشخص اجازه می‌دهد. "
                            "یا پورت‌ها را به همان تانل اضافه کنید، یا برای این تانل نوع لینک دیگری (GRE / IPIP / 6to4) انتخاب کنید، یا حالت «مستقیم»."
@@ -2584,7 +2607,7 @@ def a_audit(p):
     # internal network overlaps
     nets = []
     for t in tunnels:
-        if t.get("mode") == "gre" and t.get("gre_ip") and is_ipv4(t["gre_ip"]):
+        if (t.get("mode") == "gre" or ct_native(t)) and t.get("gre_ip") and is_ipv4(t["gre_ip"]):
             nets.append((t["name"], net30(t["gre_ip"]), t.get("dev")))
     for i in range(len(nets)):
         for j in range(i + 1, len(nets)):
@@ -2601,6 +2624,9 @@ def a_audit(p):
     for i in range(len(tunnels)):
         for j in range(i + 1, len(tunnels)):
             if same_pair_link(tunnels[i], tunnels[j], cache):
+                if ct_native(tunnels[i]):
+                    add("err", "C-Tunnel: تداخل مسیر %s / %s" % (tunnels[i]["name"],tunnels[j]["name"]))
+                    continue
                 add("err", "تانل‌های %s و %s هر دو لینک %s به یک سرور (%s) دارند؛ فقط یکی از آن‌ها کار می‌کند"
                     % (tunnels[i]["name"], tunnels[j]["name"], LINK_LABEL.get(tunnels[i].get("link") or "gre"),
                        tunnels[i]["remote_domain"]))
@@ -2696,6 +2722,8 @@ def a_list(p):
 def a_get(p):
     with LOCK:
         t = _edit_view(check_name(p.get("name")))
+        if t["engine"] == "ctunnel" and t["ct"]["tls"] and ct_listener(t) == t["role"]:
+            t["ct_fingerprint"] = ct_identity()
         try:
             t["previous"] = restart_cron_get(t["name"])
         except ApiError:
@@ -3304,8 +3332,8 @@ def a_port_test(p):
         gre_ok = run(["ping", "-c", "2", "-W", "1", "-i", "0.3", peer], timeout=6)[0] == 0
     # established tunnel connections (server: inbound on tunnel port, client: outbound to it)
     eng = t.get("engine", "rathole")
-    listener = ws_listener(t) if eng == "wstunnel" else GEN[eng]["listener"] if eng in GEN else "iran"
-    udp_tunnel = (eng == "wstunnel" and t["ws"]["scheme"] == "wts") or eng == "hysteria" or (eng == "frp" and t.get("protocol") in ("kcp", "quic")) \
+    listener = ct_listener(t) if eng == "ctunnel" else ws_listener(t) if eng == "wstunnel" else GEN[eng]["listener"] if eng in GEN else "iran"
+    udp_tunnel = (eng == "ctunnel" and t["ct"]["method"] not in CT_TCP) or (eng == "wstunnel" and t["ws"]["scheme"] == "wts") or eng == "hysteria" or (eng == "frp" and t.get("protocol") in ("kcp", "quic")) \
         or (eng == "gost" and t.get("transport") in ("kcp", "quic"))
     tunnel_conns = None
     if listener and not udp_tunnel and eng not in ("dnstt", "icmp", "iptables"):
@@ -3354,7 +3382,14 @@ def a_port_test(p):
         st.setdefault(sp, {"ctrl": "", "refused": 0, "eof": 0}).update(c)
     busy = {"tcp": listening("tcp"), "udp": listening("udp")}
     e2e = {}
-    if ir and eng != "iptables" and active == "active":
+    native_nat = ir and ct_native(t)
+    rules = []
+    if native_nat:
+        rc, output = run(["iptables","-t","nat","-S","PREROUTING"])
+        if rc == 0:
+            rules = [line.replace('"','').split() for line in output.splitlines()
+                     if "ctunnel:"+ct_name(t) in line and "-j DNAT" in line]
+    if ir and not native_nat and eng != "iptables" and active == "active":
         e2e = _run_parallel(e2e_probe, [s_["port"] for s_ in t["services"]
                                         if s_["type"] == "tcp" and s_["port"] in busy["tcp"]])
     rows = []
@@ -3365,9 +3400,12 @@ def a_port_test(p):
         d.setdefault("eof", 0)
         row = {"port": port, "type": typ, "ctrl": d["ctrl"], "refused": d["refused"], "eof": d["eof"]}
         row["listen"] = port in busy[typ]
+        if native_nat:
+            row["listen"] = any("ctunnel:"+ct_name(t) in rule and typ in rule and str(port) in rule
+                                and t["peer_ip"]+":"+str(port) in rule for rule in rules)
         if eng == "iptables" and ir:
             row["listen"] = ("--dport %d " % port) in ipt_rules + " " and ("-p %s" % typ) in ipt_rules
-        row["probe"] = tcp_probe(port) if typ == "tcp" else ("ok" if row["listen"] else "closed")
+        row["probe"] = tcp_probe(port) if typ == "tcp" and not native_nat else ("ok" if row["listen"] else "closed")
         row["e2e"] = e2e.get(port, "")
         if ir and eng == "rathole" and row["listen"] and d["ctrl"] in ("", "error"):
             d["ctrl"] = "ok"          # rathole opens a service port only while its channel is up
@@ -3386,7 +3424,7 @@ def a_port_test(p):
             if not row["listen"]:
                 problems.append("قانون فوروارد iptables برای این پورت وجود ندارد" if eng == "iptables"
                                 else "این پورت روی سرور ایران باز نشده (تانل این پورت وصل نیست)")
-            elif typ == "tcp" and eng != "iptables" and (row["probe"] != "ok" or row["e2e"] == "noconn"):
+            elif typ == "tcp" and not native_nat and eng != "iptables" and (row["probe"] != "ok" or row["e2e"] == "noconn"):
                 problems.append("اتصال به پورت سرویس برقرار نشد")
             elif row["e2e"] == "closed":
                 problems.append("اتصال تا سرور خارج کامل نشد: طرف مقابل اتصال را بست (سرویس اصلی روی این پورت در خارج جواب نمی‌دهد یا تانل این پورت وصل نیست)")
@@ -3399,7 +3437,7 @@ def a_port_test(p):
                 problems.append("اتصال به سرویس محلی %d بار رد شد" % d["refused"])
         if not problems and d["eof"] > 20:
             problems.append("قطع و وصل زیاد (%d بار early eof)" % d["eof"])
-        uncertain = (eng == "wstunnel" and typ == "udp") or (eng in ("icmp", "dnstt") and (not ir or typ != "tcp")) or (
+        uncertain = (eng == "ctunnel") or (eng == "wstunnel" and typ == "udp") or (eng in ("icmp", "dnstt") and (not ir or typ != "tcp")) or (
             ir and eng != "iptables" and typ == "tcp" and not row["e2e"])
         row["ok"] = None if uncertain and not problems else not problems
         row["problems"] = problems
@@ -3444,7 +3482,7 @@ def a_cron(p):
 
 
 def _raw_readonly(name, eng):
-    return eng in ("iptables", "dnstt", "wstunnel") or (eng == "icmp" and name.startswith("iran"))
+    return eng in ("iptables", "dnstt", "wstunnel", "ctunnel") or (eng == "icmp" and name.startswith("iran"))
 
 
 def a_raw_get(p):
@@ -4121,6 +4159,9 @@ import uuid as _uuid
 import base64 as _b64
 
 GEN = {
+    "ctunnel": {"dir": os.environ.get("RP_CT_DIR", "/root/ctunnel-core"), "ext": "env",
+                "bins": ["ctunnel-engine", "ctunnel-kernel.sh"], "label": "C-Tunnel", "repo":"CIAUB/C-Tunnel",
+                "listener": "iran", "dialer":"kharej", "udp": True},
     "wstunnel": {"dir": os.environ.get("RP_WST_DIR", "/root/wstunnel-core"), "ext": "conf",
                  "bins": ["wstunnel"], "label": "WSTunnel", "repo": "erebe/wstunnel",
                  "listener": "iran", "dialer": "kharej", "udp": True},
@@ -4261,6 +4302,161 @@ WS_SHA256 = {
     "amd64": "512edf4e7bb64fc133522220123514868fae75b5bae4124b53e396787276aa23",
     "arm64": "148895f957a68be39e2b65d28c5f2065b9c58c4a0cfd48c560b2b3267f398464",
 }
+
+
+# C-Tunnel 2.2.0. Only extract the engine and kernel helper from a pinned vendor ZIP.
+CT_SHA = {
+    "amd64": "532fadea8b6ff53a3d627bac886fd1ba82e358c0c5722f66aa2066bb3b8c7033",
+    "arm64": "478d4ab638944a80291a2490b1baefc2b737ae680148761b2231e9e97f02c3fa",
+    "armv7": "38d0aaeed01e1a37ec1a7813c51207c9199d3daa3cda440f636d6a2804604868",
+}
+CT_KERNEL = ("6to4", "ipip", "gre", "ip6gre", "xgre", "xgre-ip", "vxlan", "eoip")
+CT_TCP = ("tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux")
+CT_ZERO = ("rudp-fec", "game-udp", "game-fec", "game-dup")
+CT_QUIC = "quic-datagram"
+CT_METHODS = CT_TCP + ("udp", "udpmux", CT_QUIC, "game-kcp") + CT_ZERO + CT_KERNEL
+
+
+def ct_arch():
+    return {"armv7l": "armv7"}.get(core_arch(), core_arch())
+
+
+def ct_validate_zip(data):
+    if hashlib.sha256(data).hexdigest() != CT_SHA.get(ct_arch()):
+        raise ApiError("C-Tunnel 2.2.0: SHA-256 / " + ct_arch())
+
+
+def ct_listener(t):
+    c = t["ct"]
+    if c["method"] in CT_KERNEL:
+        return None
+    return "iran" if c["direction"] == "reverse" else "kharej"
+
+
+def ct_options(p):
+    x = p.get("ct")
+    if not isinstance(x, dict):
+        raise ApiError("C-Tunnel: تنظیمات ناقص است")
+    c = {}
+    for key, choices in (("method", CT_METHODS), ("direction", ("reverse","direct")),
+                         ("profile", ("eco","turbo","hyper")), ("congestion", ("reno","bbr")),
+                         ("fec", ("fixed","adaptive"))):
+        c[key] = x.get(key, choices[0])
+        if c[key] not in choices:
+            raise ApiError("C-Tunnel: " + key)
+    m = c["method"]
+    c["tls"] = m == CT_QUIC or (m in CT_TCP and x.get("tls") is True)
+    c["pin"] = str(x.get("pin") or "").strip().lower() if c["tls"] else ""
+    if c["pin"] and not re.fullmatch("[a-f0-9]{64}", c["pin"]):
+        raise ApiError("C-Tunnel: SHA-256 pin")
+    c["proxy"] = x.get("proxy") is True and m not in CT_KERNEL
+    c["rate"] = v_int(x.get("rate"), "Mbps", 0, 100000, 0)
+    c["lanes"] = v_int(x.get("lanes"), "Lanes", 1, 8, 1) if m in ("gre","ip6gre","xgre","xgre-ip") else 1
+    c["mtu"] = v_int(x.get("mtu"), "MTU", 576, 9000, 1400)
+    c["id"] = v_int(x.get("id"), "ID", 1, 65535, 1)
+    if m != CT_QUIC:
+        c["fec"] = "fixed"
+    if m in CT_KERNEL:
+        c["direction"] = "direct"
+        for key in ("local","remote","inside"):
+            try:
+                addr = ipaddress.ip_address(str(x.get(key) or ""))
+            except ValueError:
+                raise ApiError("C-Tunnel: " + key)
+            if addr.version != (6 if m == "ip6gre" and key != "inside" else 4) or addr.is_multicast or addr.is_unspecified or addr.is_loopback or "%" in str(addr):
+                raise ApiError("C-Tunnel: " + key)
+            c[key] = str(addr)
+        if c["local"] == c["remote"] or not any(ipaddress.ip_address(c["inside"]) in ipaddress.ip_network(n)
+                                                for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")):
+            raise ApiError("C-Tunnel: IP /30")
+        peer30(c["inside"])
+    return c
+
+
+def ct_name(t):
+    return "nf" + t["role"][0] + str(t["port"])
+
+
+def ct_identity(create=False):
+    root = GEN["ctunnel"]["dir"]
+    pem = os.path.join(root, "transport-identity.pem")
+    if not os.path.exists(pem):
+        if not create:
+            return ""
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            key, cert = [os.path.join(tmp, x) for x in ("key","cert")]
+            checked(["openssl","req","-new","-x509","-nodes","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
+                     "-days","3650","-subj","/CN=NETIFAY","-keyout",key,"-out",cert])
+            with open(cert,"rb") as f, open(key,"rb") as g:
+                _write_bytes(pem, f.read()+g.read(), 0o600)
+    if os.path.islink(pem) or os.stat(pem).st_mode & 0o077:
+        raise ApiError("C-Tunnel: invalid identity permissions")
+    try:
+        pub = subprocess.check_output(["openssl","x509","-in",pem,"-noout","-pubkey"],timeout=5)
+        der = subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=pub,timeout=5)
+    except (OSError,subprocess.SubprocessError):
+        raise ApiError("C-Tunnel: invalid TLS identity")
+    return hashlib.sha256(der).hexdigest()
+
+
+def ct_config(t):
+    c, role, port = t["ct"], t["role"], t["port"]
+    m, name = c["method"], ct_name(t)
+    kernel = m in CT_KERNEL
+    local, remote = "", ""
+    if kernel:
+        local, remote = c["local"], c["remote"]
+    elif role != ct_listener(t):
+        remote = gen_link_target(t).strip("[]")
+    if not kernel and t["mode"] == "gre":
+        local = gen_bind_host(t).strip("[]")
+    env = dict(NAME=name, DEV="ct-"+name, ROLE=role, KIND=m, PORT=port if not kernel or m=="vxlan" else 0,
+               LOCAL_IP=local, REMOTE_IP=remote, SECRET=t["token"], PROFILE=c["profile"], RATE_MBIT=c["rate"],
+               REVERSE=int(c["direction"]=="reverse"), DIRECT_L4=int(c["direction"]=="direct" and not kernel),
+               NO_INTERFACE=int(m in CT_ZERO), SEND_REAL_CLIENT_IP=int(c["proxy"]), FEC_MODE=c["fec"],
+               STREAM_TLS=int(c["tls"]), STREAM_PIN=c["pin"], QUIC_CONGESTION=c["congestion"],
+               FORWARDS=" ".join(str(p) for p in sorted({s["port"] for s in t["services"]})))
+    if kernel:
+        a, b = ("1","2") if role=="iran" else ("2","1")
+        prefix = "fd42:%x:%x::" % (port,c["id"])
+        env.update(INDEX=1+(c["id"]-1)%254, MTU=c["mtu"], LANES=c["lanes"], GRE_KEY=c["id"], VNI=c["id"], TUNNEL_ID=c["id"],
+                   TUN_LOCAL4=c["inside"], TUN_REMOTE4=peer30(c["inside"]),
+                   CARRIER_LOCAL6=prefix+a, CARRIER_REMOTE6=prefix+b)
+    # The kernel helper sources this file. Keep every value in a strict alphabet.
+    if any(not re.fullmatch(r"[a-zA-Z0-9 @.:=_+-]*", str(v)) for v in env.values()):
+        raise ApiError("C-Tunnel: invalid configuration value")
+    return "".join('%s="%s"\n' % (k,v) for k,v in env.items())
+
+
+def ct_kernel_unit(t):
+    name = ct_name(t)
+    root = "/run/netifay-" + name
+    helper = gen_bin("ctunnel","ctunnel-kernel.sh")
+    cfg = p_cfg(t["name"],"ctunnel")
+    lines = ["UMask=0077","RuntimeDirectory=netifay-"+name,"RuntimeDirectoryMode=0700",
+             "Environment=CT_DIR="+root,
+             "ExecStartPre=/usr/bin/install -D -m 600 %s %s/tunnels/%s.env" % (cfg,root,name)]
+    if t["ct"]["method"] == "eoip":
+        lines += ["Type=simple","ExecStartPre=/bin/bash %s up %s" % (helper,name),
+                  "ExecStart="+gen_exec(t),"Restart=on-failure","RestartSec=5"]
+    else:
+        lines += ["Type=oneshot","RemainAfterExit=yes","ExecStart=/bin/bash %s up %s" % (helper,name)]
+    lines += ["ExecStopPost=/bin/bash %s down %s" % (helper,name),"TimeoutStartSec=90"]
+    return "\n".join(lines)+"\n"
+
+
+def ct_native(t):
+    return t.get("engine") == "ctunnel" and (t.get("ct") or {}).get("method") in CT_KERNEL
+
+
+def ct_preflight(t):
+    if ct_native(t):
+        required = ["bash","ip","iptables","sysctl"]
+        if t["ct"]["rate"]:
+            required.append("tc")
+        missing = [exe for exe in required if not shutil.which(exe)]
+        if missing:
+            raise ApiError("C-Tunnel: " + ", ".join(missing))
 
 
 def ws_listener(t):
@@ -4438,6 +4634,8 @@ def ws_args(t):
 
 
 def gen_engine_config(t):
+    if t["engine"] == "ctunnel":
+        return ct_config(t)
     if t["engine"] == "wstunnel":
         return ws_config(t)
     eng, role, P = t["engine"], t["role"], t["port"]
@@ -4712,6 +4910,8 @@ def ensure_gen_cert(name, eng):
 def gen_exec(t):
     eng, role = t["engine"], t["role"]
     cfg = p_cfg(t["name"], eng)
+    if eng == "ctunnel":
+        return "%s -config %s" % (gen_bin(eng),cfg)
     if eng == "wstunnel":
         return " ".join(shlex.quote(x.replace("%", "%%").replace("$", "$$")) for x in ws_args(t))
     if eng == "frp":
@@ -4765,7 +4965,9 @@ def gen_service_unit(t):
         pre += "ExecStartPre=/bin/bash %s\n" % p_extra(name, eng, "mptcp.sh")
     desc = "%s %s %s%s" % (GEN[eng]["label"], "Iran" if t["role"] == "iran" else "Kharej", name,
                            (" over " + LINK_LABEL[t.get("link", "gre")]) if link else "")
-    if eng == "iptables":
+    if eng == "ctunnel" and t["ct"]["method"] in CT_KERNEL:
+        body = ct_kernel_unit(t)
+    elif eng == "iptables":
         body = ("Type=oneshot\nRemainAfterExit=yes\n%sExecStart=/bin/bash %s start\nExecStop=/bin/bash %s stop\n"
                 % (pre, p_cfg(name, eng), p_cfg(name, eng)))
     else:
@@ -4789,6 +4991,10 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
             v_int(p.get("port"), "شماره تانل", 10, 65535)
     name = "%s%d" % (role, port)
     t = {"name": name, "role": role, "port": port, "engine": eng, "ipv6": False}
+    if eng == "ctunnel":
+        t["ct"] = c = ct_options(p)
+        listener = ct_listener(t)
+        info = dict(info, listener=listener, dialer=None if not listener else ("kharej" if listener=="iran" else "iran"))
     if eng == "wstunnel":
         t["ws"] = w = ws_options(p)
         listener = ws_listener(t)
@@ -4831,6 +5037,21 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
     elif role == info["dialer"]:
         other = "خارج" if role == "iran" else "ایران"
         t["remote_host"] = v_host(p.get("remote_host"), "آدرس سرور %s (دامنه یا IP)" % other)
+    if eng == "ctunnel":
+        if len(t["token"]) < 16:
+            raise ApiError("C-Tunnel: حداقل طول توکن ۱۶ کاراکتر است")
+        if not listener:
+            if mode != "direct":
+                raise ApiError("C-Tunnel: kernel methods require Direct mode")
+            t["gre_ip"] = c["inside"]
+            t["peer_ip"] = peer30(c["inside"])
+        elif role == listener:
+            c["pin"] = ""
+        else:
+            if mode == "direct":
+                t["remote_host"] = v_ipv4(t["remote_host"], "C-Tunnel IPv4")
+            if c["tls"] and not c["pin"]:
+                raise ApiError("C-Tunnel: SHA-256 pin required")
     # engine options
     t["protocol"] = str(p.get("protocol") or "tcp")
     if eng == "frp" and t["protocol"] not in FRP_PROTOCOLS:
@@ -4911,6 +5132,12 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
     if eng == "dnstt" and len(svcs) != 1:
         raise ApiError("هر تانل DNS فقط یک پورت سرویس (TCP) دارد؛ برای پورت دیگر یک تانل DNS دیگر با دامنه دیگر بسازید")
     t["services"] = sorted(svcs, key=lambda x: (x["port"], x["type"]))
+    if eng == "ctunnel":
+        if any(sp == port for sp, _ in seen):
+            raise ApiError("C-Tunnel: service port equals tunnel port")
+        # Each upstream forward owns both protocols. Require explicit acknowledgement.
+        if not all((sp, proto) in seen for sp, _ in seen for proto in ("tcp","udp")):
+            raise ApiError("C-Tunnel: select TCP + UDP for each service port")
     if eng == "wstunnel":
         if len(t["token"]) < 8:
             raise ApiError("توکن WSTunnel باید حداقل ۸ کاراکتر باشد")
@@ -4933,10 +5160,10 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
         for x in t["services"]:
             if (x["port"], x["type"]) not in old_ports and x["port"] in busy[x["type"]]:
                 raise ApiError("پورت %d/%s روی این سرور در حال استفاده است" % (x["port"], x["type"]))
-    if eng == "wstunnel":
+    if eng in ("ctunnel","wstunnel"):
         exempt = {(num, typ) for num, typ, _ in _listener_ports(existing)} if existing else set()
         _check_restore_ports(t, busy, exempt)
-    if not existing and info["listener"] == role and eng not in ("iptables", "icmp"):
+    if not existing and info["listener"] == role and eng not in ("iptables", "icmp", "ctunnel"):
         proto = "udp" if (eng in ("hysteria", "dnstt") and not t["faketcp"]) or (eng == "frp" and t["protocol"] in ("kcp", "quic")) \
             or (eng == "gost" and t["transport"] in ("kcp", "quic")) else "tcp"
         if port in busy[proto]:
@@ -4959,7 +5186,7 @@ def build_gen(p, existing=None, *, preview=False, portable=False):
     return t
 
 
-META_KEYS = ("ws", "engine", "role", "port", "mode", "link", "mtu", "local_domain", "remote_domain", "gre_ip", "peer_ip",
+META_KEYS = ("ct", "ws", "engine", "role", "port", "mode", "link", "mtu", "local_domain", "remote_domain", "gre_ip", "peer_ip",
              "remote_host", "token", "services", "protocol", "tcp_mux", "pool", "transport", "obfs", "xsec", "sni",
              "fec", "faketcp", "mptcp", "mptcp_ips", "dns_domain", "resolver", "icmp_quiet", "layer_ports")
 
@@ -4982,6 +5209,8 @@ def _parse_gen(name, eng, meta):
         v_port(service.get("port"))
     m = NAME_RE.match(name)
     t = {k: meta.get(k) for k in META_KEYS}
+    if eng == "ctunnel":
+        t["ct"] = ct_options(meta)
     if eng == "wstunnel":
         t["ws"] = ws_options(meta)
     t.update({"name": name, "engine": eng, "role": m.group(1), "port": int(m.group(2))})
@@ -4996,7 +5225,7 @@ def _parse_gen(name, eng, meta):
     t["layer_ports"] = t.get("layer_ports") or []
     t["cdn_domain"], t["cdn_tls"], t["ipv6"], t["nodelay"] = "", False, False, False
     t["heartbeat"] = 0
-    t["dev"] = link_dev(name, t["link"])
+    t["dev"] = "ct-"+ct_name(t) if ct_native(t) else link_dev(name, t["link"])
     t["has_gre_script"] = (t["mode"] != "gre") or os.path.isfile(p_gre(name, eng))
     try:
         t["peer_calc"] = peer30(t["gre_ip"]) if t["gre_ip"] else ""
@@ -5030,6 +5259,8 @@ def write_gen(t):
             os.remove(p_gre(name, eng))
         except FileNotFoundError:
             pass
+    if eng == "ctunnel" and t["ct"]["tls"] and ct_listener(t) == t["role"]:
+        ct_identity(True)
     if eng == "wstunnel":
         ws_prepare(t)
     if eng == "hysteria" and t["role"] == "kharej":
@@ -5059,7 +5290,7 @@ def write_gen(t):
         write_file(p_extra(name, eng, "layers.sh"), gen_hy_layers(t), 0o700)
     if eng == "xray" and t.get("mptcp"):
         write_file(p_extra(name, eng, "mptcp.sh"), gen_mptcp_script(t), 0o700)
-    write_file(p_meta(name, eng), json.dumps({k: t.get(k) for k in META_KEYS if k != "ws" or eng == "wstunnel"}, indent=2, ensure_ascii=False), 0o600)
+    write_file(p_meta(name, eng), json.dumps({k: t.get(k) for k in META_KEYS if (k != "ws" or eng == "wstunnel") and (k != "ct" or eng == "ctunnel")}, indent=2, ensure_ascii=False), 0o600)
     write_file(p_cfg(name, eng), gen_engine_config(t), 0o700 if eng == "iptables" else 0o600)
     write_file(p_service(name, eng), gen_service_unit(t))
 
@@ -5148,6 +5379,9 @@ def gen_version(eng):
     b = gen_bin(eng)
     if not os.path.isfile(b):
         return ""
+    if eng == "ctunnel":
+        rc, out = run([b, "-version"], timeout=5)
+        return out.strip().replace("ctunnel-engine ", "", 1) if not rc else ""
     if eng == "amneziawg":
         rc, out = run([b, "--version"], timeout=5)
         mm = re.search(r"amneziawg-go (\S+)", out)
@@ -5175,7 +5409,12 @@ def _pick_members(names, wanted):
 def install_gen_bytes(eng, data, filename=""):
     wanted = GEN[eng]["bins"]
     blobs = {}
-    if data[:2] == b"\x1f\x8b":
+    if eng == "ctunnel":
+        ct_validate_zip(data)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            blobs = {"ctunnel-engine":z.read("ctunnel-offline/ctunnel-engine-linux-"+ct_arch()),
+                     "ctunnel-kernel.sh":z.read("ctunnel-offline/ctunnel-kernel.sh")}
+    elif data[:2] == b"\x1f\x8b":
         try:
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
                 mem = {m.name: m for m in tar.getmembers() if m.isfile()}
@@ -5212,7 +5451,8 @@ def install_gen_bytes(eng, data, filename=""):
     try:
         originals = {}
         for w, blob in blobs.items():
-            if blob[:4] != b"\x7fELF":
+            helper = eng == "ctunnel" and w == "ctunnel-kernel.sh"
+            if not helper and blob[:4] != b"\x7fELF":
                 raise ApiError("%s یک باینری لینوکس (ELF) نیست" % w)
             tmp = os.path.join(tmpdir, w)
             _write_bytes(tmp, blob, 0o755)
@@ -5220,7 +5460,7 @@ def install_gen_bytes(eng, data, filename=""):
                 rc, ver = run([tmp, "--version"], timeout=5)
                 if rc or not re.match(r"^wstunnel(?:-cli)? v?11\.([1-9]\d*)\.", ver.strip()):
                     raise ApiError("WSTunnel 11.1.x یا جدیدتر از شاخهٔ 11 لازم است")
-            rc, out = run([tmp, "-h"], timeout=5)
+            rc, out = run(["/bin/bash", "-n", tmp] if helper else [tmp, "-h"], timeout=5)
             # Some CLIs return a usage status for -h. Never accept signals or silent errors.
             usage = rc in (1, 2) and any(k in out.lower() for k in ("usage", "help", "options:", "flags:"))
             if "Exec format" in out or "shared libraries" in out or (rc != 0 and not usage):
@@ -5305,6 +5545,10 @@ def core_arch():
 
 
 def core_asset(eng):
+    if eng == "ctunnel":
+        if ct_arch() not in CT_SHA:
+            raise ApiError("C-Tunnel: unsupported CPU")
+        return "ctunnel-offline-%s.zip" % ct_arch()
     a = core_arch()
     if eng == "rathole":
         if a == "amd64" and "libssl.so.3" not in run(["ldconfig", "-p"])[1]:
@@ -5333,6 +5577,8 @@ def fetch_core(eng):
                            % (url, out.strip()[:160]))
         with open(tmp, "rb") as f:
             data = f.read()
+        if eng == "ctunnel":
+            ct_validate_zip(data)
         if eng == "wstunnel" and hashlib.sha256(data).hexdigest() != WS_SHA256[arch]:
             raise ApiError("WSTunnel: SHA-256 فایل دانلودشده با نسخه رسمی مطابقت ندارد")
         return data, url
@@ -5758,7 +6004,7 @@ def plan_restore(man, files):
                         others = [k for k in existing if k != name and k.startswith("kharej") and engine_of(k) == eng]
                         if others or eng in singles:
                             raise ApiError("نمونهٔ سمت خارج از قبل وجود دارد: " + eng)
-                    if candidate.get("mode") == "gre":
+                    if candidate.get("mode") == "gre" or ct_native(candidate):
                         for key in existing - {name}:
                             if key not in peers:
                                 peers[key] = _reservation_config(key)
@@ -5785,7 +6031,7 @@ def plan_restore(man, files):
                         if owners:
                             raise ApiError("پورت %d/%s رزرو شده است: %s" %
                                            (key[0], key[1], ", ".join(sorted(owners))))
-                    if candidate.get("mode") == "gre":
+                    if candidate.get("mode") == "gre" or ct_native(candidate):
                         if inventory is None:
                             inventory = _subnet_inventory(sorted(existing))
                         _check_subnet(candidate, inventory)
@@ -5793,7 +6039,7 @@ def plan_restore(man, files):
                         inventory[0].setdefault(net30(ip), {})[name] = ip
                     if singleton:
                         singles[eng] = name
-                    if candidate.get("mode") == "gre":
+                    if candidate.get("mode") == "gre" or ct_native(candidate):
                         peers[name] = candidate
                     for key in proposed:
                         reservations.setdefault(key, set()).add(name)
@@ -10785,13 +11031,6 @@ body{transition:background .25s,color .25s}
 header{position:sticky;top:0;z-index:20;background:var(--hdr);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
 .hbar{max-width:1100px;margin:auto;display:flex;align-items:center;gap:10px;padding:10px 14px}
 .logo{width:44px;height:44px;object-fit:contain;flex:none;background:transparent}
-.nightMark{position:relative;display:flex;flex:none}
-.nightMark canvas{position:absolute;pointer-events:none;left:50%;top:50%;transform:translate(-50%,-50%);width:146%;height:146%;display:none}
-:root[data-theme=dark] .nightMark canvas{display:block}
-@media(prefers-reduced-motion:reduce){
-  :root[data-theme=dark] .nightMark canvas{display:none}
-  :root[data-theme=dark] .nightMark img{filter:drop-shadow(0 0 4px #038fff)}
-}
 .login .logo{width:54px;height:54px}
 @media(max-width:365px){.login .logo{width:42px;height:42px}.login .card{padding:16px}}
 .htitle{letter-spacing:.5px}
@@ -10984,7 +11223,7 @@ input.mustchange{border-color:var(--warn);background:rgba(245,158,11,.06)}
 <div id="app" class="hidden">
   <header>
     <div class="hbar">
-      <span class="nightMark"><img class="logo" alt="NETIFAY"><canvas width="168" height="168" aria-hidden="true"></canvas></span>
+      <img class="logo" alt="NETIFAY">
       <div class="hname"><div class="htitle">NETIFAY</div><div class="hsub ltr" id="hostName" style="text-align:right"></div></div><span class="curTab" id="curTab"></span>
       <div class="grow"></div>
       <button class="btn sm langBtn"></button>
@@ -11406,7 +11645,7 @@ function cardHtml(t,isOpen){
   const linkPill=direct?_L('<span class="pill">مستقیم</span>'):cdn?'<span class="pill"><span class="dot '+(act?'ok':'bad')+'"></span>CDN</span>':'<span class="pill"><span class="dot '+(greOk?'ok':'bad')+'"></span>'+lkName+'</span>';
   let kv='';
   if(direct){
-    const dialSide=t.role===(t.engine==='wstunnel'?wsDial(t):(ENG[t.engine]||ENG.rathole).dialer);
+    const dialSide=t.role===(t.engine==='ctunnel'?ctDial(t):t.engine==='wstunnel'?wsDial(t):(ENG[t.engine]||ENG.rathole).dialer);
     kv=t.engine==='iptables'?_L('<dt>فوروارد به</dt><dd class="ltr">')+esc(t.remote_host||'-')+'</dd>':
       '<dt>'+(dialSide?_L('مقصد'):_L('گوش دادن'))+'</dt><dd class="ltr">'+(dialSide?esc(t.remote_host||'-')+':'+esc(t.port):((t.ipv6?'[::]':'0.0.0.0')+':'+esc(t.port)))+'</dd>';
   }else if(cdn){
@@ -11420,7 +11659,7 @@ function cardHtml(t,isOpen){
   }
   const more='<dl class="kv">'+
     (t.engine==='frp'?'<dt>FRP</dt><dd class="ltr">'+esc(t.protocol)+(t.tcp_mux?' · mux':'')+(t.role==='kharej'?' · pool '+esc(t.pool):'')+'</dd>':'')+
-    (t.engine==='wstunnel'?'<dt>WSTunnel</dt><dd class="ltr">'+esc(t.ws.direction+' · '+t.ws.scheme.toUpperCase())+'</dd>':'')+
+    (t.engine==='ctunnel'&&t.ct?'<dt>C-Tunnel</dt><dd class="ltr">'+esc(t.ct.method.toUpperCase()+' · '+t.ct.direction)+'</dd>':t.engine==='wstunnel'?'<dt>WSTunnel</dt><dd class="ltr">'+esc(t.ws.direction+' · '+t.ws.scheme.toUpperCase())+'</dd>':'')+
     (t.engine==='gost'?'<dt>Gost</dt><dd class="ltr">relay+'+esc(t.transport)+'</dd>':'')+
     (t.engine==='hysteria'?'<dt>Hysteria2</dt><dd>QUIC/UDP'+(t.obfs?' · obfs':'')+'</dd>':'')+
     (t.engine==='xray'?'<dt>Xray</dt><dd class="ltr">VLESS REALITY · '+esc(t.sni)+(t.mptcp?' · MPTCP':'')+'</dd>':'')+
@@ -11587,6 +11826,44 @@ const WS_HELP=['pool','rev','ping','dns','proxy','local'];
 function wsHelpText(){return wsParagraphs(WS_HELP)}
 function wsAdvanced(){return wsBlock('advanced',...WS_HELP)}
 function wsDial(t){return t.ws?.direction==='forward'?'iran':'kharej'}
+const CTK=["6to4", "ipip", "gre", "ip6gre", "xgre", "xgre-ip", "vxlan", "eoip"], CTM=["tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux", "udp", "udpmux", "quic-datagram", "game-kcp", "rudp-fec", "game-udp", "game-fec", "game-dup", "6to4", "ipip", "gre", "ip6gre", "xgre", "xgre-ip", "vxlan", "eoip"], CTT=["tcp", "tcpmux", "ws", "wsmux", "wss", "wssmux"];
+function ctDial(t){return CTK.includes(t.ct?.method)?'':t.ct?.direction==='direct'?'iran':'kharej'}
+function ctNote(){return wsLabel('هر پورت سرویس برای TCP و UDP با هم باز می‌شود.','Each service port opens both TCP and UDP.','每个服务端口同时开放 TCP 和 UDP。','Каждый порт открывается для TCP и UDP.')}
+function ctNative(){return wsLabel('لینک کرنل لینوکس با دسترسی روت، مسیریابی و NAT. آدرس‌های دو سر را جابه‌جا و از دو میزبان یک شبکه خصوصی /30 استفاده کنید. توکن ترافیک کرنل را رمز نمی‌کند.','Linux kernel link with root, routing and NAT. Swap endpoint IPs and use opposite hosts of one private /30. The token does not encrypt kernel traffic.','需 root、路由和 NAT。交换端点地址，并使用同一私有 /30 的两个主机地址。令牌不加密内核流量。','Нужны root, маршрутизация и NAT. Поменяйте адреса концов местами и используйте два узла одной частной /30. Токен не шифрует трафик ядра.')}
+function ctPin(){return wsLabel('ابتدا سمت شنونده را ذخیره و دوباره ویرایش کنید. اثر انگشت را از راه مطمئن به سمت اتصال‌گیرنده منتقل کنید.','Save and reopen the listener. Copy its fingerprint securely to the dialing side.','保存并重新打开监听端，将指纹安全地复制到连接端。','Сохраните и откройте слушающий узел. Безопасно скопируйте отпечаток на подключающийся узел.')}
+function ctDir(){return wsLabel('معکوس از خارج به ایران، مستقیم از ایران به خارج','Reverse dials from abroad to Iran, direct from Iran to abroad','反向由境外连接伊朗，直连方向相反','Обратное подключение в Иран, прямое из Ирана')}
+function ctFields(w,fp){
+ const L=wsLabel;
+
+ const select=(key,label,values,def)=>'<label class="f"><span>'+label+'</span><select name="ct_'+key+'">'+Object.entries(values).map(([v,text])=>'<option value="'+esc(v)+'"'+((w[key]??def)===v?' selected':'')+'>'+esc(text)+'</option>').join('')+'</select></label>';
+ const input=(key,label,def='',ph='')=>'<label class="f"><span>'+label+'</span><input class="ltr" name="ct_'+key+'" value="'+esc(String(w[key]??def))+'" placeholder="'+esc(ph)+'"'+(typeof def==='number'?' inputmode="numeric"':'')+'></label>';
+ const sw=(key,label)=>'<label class="sw"><span>'+label+'</span><input type="checkbox" name="ct_'+key+'"'+(w[key]?' checked':'')+'></label>';
+
+ return '<div class="esec" id="ctSec"><h3>C-Tunnel · 2.2.0</h3><div class="row">'+
+ select('method',L('روش','Method','方式','Метод'),Object.fromEntries(CTM.map(k=>[k,k.toUpperCase()])),'tcp')+
+ input('rate',L('محدودیت سرعت','Rate limit','限速','Лимит')+' Mbps · 0 = ∞',0)+'</div>'+
+ '<div id="ctApp"><div class="row">'+select('direction',L('جهت','Direction','方向','Направление'),{reverse:'Reverse',direct:'Direct'},'reverse')+
+ select('profile',L('پروفایل','Profile','配置','Профиль'),{eco:'Eco',turbo:'Turbo',hyper:'Hyper'},'eco')+'</div><div class="hint">'+ctDir()+'</div>'+
+ sw('proxy','PROXY protocol v2 · TCP')+'<div id="ctTLS">'+sw('tls','TLS + SHA-256')+'</div>'+
+ '<div class="row" id="ctQUIC">'+select('congestion','QUIC',{reno:'Reno',bbr:'BBR'},'reno')+select('fec','FEC',{fixed:'Fixed',adaptive:'Adaptive'},'fixed')+'</div>'+
+ '<div id="ctCert"><div class="hint">'+ctPin()+'</div><div id="ctPeer">'+input('pin','SHA-256')+'</div><div id="ctFP" class="ltr" style="overflow-wrap:anywhere;user-select:all">'+esc(fp||'')+'</div></div></div>'+
+ '<div id="ctKernel"><div class="hint">'+ctNative()+'</div><div class="row">'+input('local',L('آدرس محلی','Local IP','本地 IP','Локальный IP'))+input('remote',L('آدرس مقابل','Peer IP','对端 IP','IP узла'))+'</div><div class="row">'+
+ input('inside',L('آدرس داخلی','Private IP','私有 IP','Частный IP')+' /30','','10.42.1.1')+input('mtu','MTU',1400)+input('id','Key / VNI / ID',1)+input('lanes',L('مسیرها','Lanes','通道','Каналы'),1)+'</div></div><div class="hint">'+ctNote()+'</div></div>'
+}
+function readCt(){
+ const c={};for(const el of $$('#ctSec [name]'))c[el.name.slice(3)]=el.type==='checkbox'?el.checked:el.value.trim();
+ return c
+}
+function ctSync(){
+ const f=S.ff,c=f.ct=readCt(),k=CTK.includes(c.method),q=c.method==='quic-datagram',dial=f.role===ctDial(f);
+ const show=(sel,on)=>$(sel).classList.toggle('hidden',!on);
+ show('#ctKernel',k);show('#ctApp',!k);show('#ctQUIC',q);show('#ctTLS',CTT.includes(c.method));
+ show('#ctCert',q||CTT.includes(c.method)&&c.tls);show('#ctPeer',dial);show('#ctFP',!dial);
+ $('[name=ct_lanes]').parentNode.classList.toggle('hidden',!['gre','ip6gre','xgre','xgre-ip'].includes(c.method));
+ show('#modeSeg [data-m=gre]',!k);
+ $('#lPort').textContent=k&&c.method!=='vxlan'?_L('شماره تانل'):_L('پورت تانل');
+ return k
+}
 function wsFields(w){
  const L=wsLabel;
  const select=(key,label,values,def)=>'<label class="f"><span>'+label+'</span><select name="ws_'+key+'">'+Object.entries(values).map(([v,text])=>'<option value="'+esc(v)+'"'+((w[key]??def)===v?' selected':'')+'>'+esc(text)+'</option>').join('')+'</select></label>';
@@ -11647,7 +11924,7 @@ function renderForm(){
       engine:'rathole',transport:'tcpmux',keepalive:75,channel_size:2048,mux_con:8,mux_version:1,conn_pool:8,aggressive:false,dial_timeout:10,edge_ip:'',remote_host:'',
       link:'gre',protocol:'tcp',tcp_mux:true,pool:8,gtransport:'tls',obfs:'',xsec:'reality',sni:'www.speedtest.net',fec:'',faketcp:false,mptcp:false,mptcp_ips:'',dns_domain:'',resolver:'udp:8.8.8.8:53',icmp_quiet:false};
   if(clone){f.peer_ip='';S.src=e;if(f.role==='iran')f.services=[]}else S.src=null;
-  f.ws=Object.assign({},e?.ws||{});S.ff=f;
+  f.ct=Object.assign({},e?.ct||{});f.ws=Object.assign({},e?.ws||{});S.ff=f;
   const el=$('#tab-form');
   el.innerHTML='<div class="form">'+
    '<h2>'+(edit?_L('ویرایش تانل <span class="ltr">')+esc(e.name)+'</span>':clone?_L('کلون از <span class="ltr">')+esc(e.clone_of)+'</span>':_L('ساخت تانل جدید'))+'</h2>'+
@@ -11676,7 +11953,7 @@ function renderForm(){
    _L('<label class="f" id="peerWrap"><span>IP داخلی سرور ایران</span><input class="ltr" name="peer_ip" placeholder="خودکار" value="')+esc(f.peer_ip)+_L('"><div class="hint">خالی بگذارید تا خودکار حساب شود.</div></label>')+
    '<label class="f" id="mtuWrapA"><span>MTU</span><input class="ltr" name="mtu" inputmode="numeric" value="'+esc(f.mtu)+'"></label></div>'+
    '<label class="f hidden" id="mtuWrapB"><span>MTU</span><input class="ltr" name="mtu2" inputmode="numeric" value="'+esc(f.mtu)+'"></label></div>'+
-   wsFields(f.ws)+
+   ctFields(f.ct,e?.ct_fingerprint)+wsFields(f.ws)+
    _L('<div id="frpSec" class="esec"><h3>تنظیمات FRP</h3><div class="row">')+
    _L('<label class="f"><span>پروتکل (هر دو سرور یکی)</span><select name="protocol">')+['tcp','kcp','quic','websocket'].map(x=>'<option'+(x===(f.protocol||'tcp')?' selected':'')+'>'+x+'</option>').join('')+_L('</select><div class="hint">kcp و quic روی UDP هستند؛ برای لینک‌های پرافت.</div></label>')+
    _L('<label class="f fr-kh"><span>Pool count (اتصال‌های آماده)</span><input class="ltr" name="pool" inputmode="numeric" value="')+esc(f.pool)+'"></label></div>'+
@@ -11721,6 +11998,7 @@ function renderForm(){
    '<pre class="out hidden" id="createLog" style="margin-top:12px"></pre>'+
    '</form></div>';
   S.ff.engine=f.engine;
+  $('#ctSec').onchange=()=>{if(S.ff.engine==='ctunnel')setMode(S.ff.mode)};
   $('#wsSec').onchange=()=>{if(S.ff.engine==='wstunnel'){wsSync();setMode(S.ff.mode)}};
   setRole(f.role,edit);setEngine(f.engine,edit||clone);renderSvcs();
   $('#engSeg').onclick=ev=>{const b=ev.target.closest('button');if(!b||edit||clone)return;collect();setEngine(b.dataset.e,false)};
@@ -11763,6 +12041,7 @@ const CF_TLS=[443,2053,2083,2087,2096,8443],CF_HTTP=[80,8080,8880,2052,2082,2086
 const ENG={
   rathole:{label:'Rathole',modes:['gre'],dialer:'kharej',desc:_L('Rathole: خارج به ایران وصل می‌شود (معکوس). روی لینک GRE/IPIP/6to4.')},
   backhaul:{label:'Backhaul',modes:['gre','direct','cdn'],dialer:'kharej',desc:_L('Backhaul: خارج به ایران وصل می‌شود؛ tcp / tcpmux / ws / wss و CDN کلادفلر.')},
+  ctunnel:{label:'C-Tunnel',modes:['direct','gre'],dialer:'kharej',desc:ctNote()},
   wstunnel:{label:'WSTunnel',modes:['direct','gre'],dialer:'kharej',desc:WT('match')},
   frp:{label:'FRP',modes:['gre','direct'],dialer:'kharej',desc:_L('FRP: خارج (frpc) به ایران (frps) وصل می‌شود؛ پروتکل tcp / kcp / quic / websocket.')},
   gost:{label:'Gost',modes:['gre','direct'],dialer:'iran',desc:_L('Gost: ایران به خارج وصل می‌شود (رله)؛ tls / mtls / ws / wss / grpc / kcp / quic …')},
@@ -11781,12 +12060,13 @@ function setEngine(e,locked){
   $$('#modeSeg button').forEach(b=>b.classList.toggle('hidden',modes.indexOf(b.dataset.m)<0));
   $('#bhSec').classList.toggle('hidden',!bh);$('#rhTitle').textContent=bh?_L('تنظیمات عمومی'):_L('تنظیمات rathole');
   $('#commonSec').classList.toggle('hidden',gen);
-  [['wstunnel','#wsSec'],['frp','#frpSec'],['gost','#gostSec'],['hysteria','#hySec'],['xray','#xrSec'],['dnstt','#dnsSec'],['icmp','#icmpSec']].forEach(x=>$(x[1]).classList.toggle('hidden',e!==x[0]));
+  [['ctunnel','#ctSec'],['wstunnel','#wsSec'],['frp','#frpSec'],['gost','#gostSec'],['hysteria','#hySec'],['xray','#xrSec'],['dnstt','#dnsSec'],['icmp','#icmpSec']].forEach(x=>$(x[1]).classList.toggle('hidden',e!==x[0]));
   $$('.fr-ir').forEach(x=>x.classList.toggle('hidden',!ir));
   $$('.fr-kh').forEach(x=>x.classList.toggle('hidden',ir));
   $('#tokWrap').classList.toggle('hidden',!!E.notoken);
   $('#lPort').textContent=(e==='iptables'||e==='icmp')?_L('شماره تانل'):_L('پورت تانل');
   if(!(S.form&&S.form.name))$('#portHint').textContent=(e==='iptables'||e==='icmp')?_L('فقط برای نام‌گذاری (10 تا 65535)؛ پورتی باز نمی‌شود.'):e==='hysteria'?_L('پورت UDP تانل (با Fake TCP، پورت TCP)؛ باید در هر دو سرور یکی باشد.'):e==='dnstt'?_L('پورت UDP داخلی سرور خارج؛ کاربرها به آن وصل نمی‌شوند. در هر دو سرور یکی باشد.'):_L('باید در هر دو سرور یکی باشد.');
+  $('#bulkType').classList.toggle('hidden',e==='ctunnel');
   $('#bulkType').querySelector('option[value=udp],option:nth-child(2)').disabled=!!E.noudp;
   if(E.noudp&&$('#bulkType').value==='udp')$('#bulkType').value='tcp';
   const tr=$('[name=transport]').value,mux=/mux$/.test(tr),ws=/^ws/.test(tr);
@@ -11813,17 +12093,21 @@ function setMode(m){
     const tr=trSel.value;$$('.bh-mux').forEach(x=>x.classList.toggle('hidden',!/mux$/.test(tr)));
     $$('.bh-ws').forEach(x=>x.classList.toggle('hidden',S.ff.role==='iran'||!/^ws/.test(tr)));
   }
+  const nativeCt=S.ff.engine==='ctunnel'&&ctSync();
+  if(nativeCt)m='direct';
   S.ff.mode=m;const cdn=m==='cdn',direct=m==='direct',ir=S.ff.role==='iran',tls=bh?/^wss/.test(trSel.value):$('[name=cdn_tls]').checked;
   $('#cdnTlsWrap').classList.toggle('hidden',bh);
   $$('#modeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.m===m));
   $('#cdnSec').classList.toggle('hidden',!cdn);$('#greSec').classList.toggle('hidden',cdn||direct);
   if(S.ff.engine==='wstunnel')wsSync();
-  const E=ENG[S.ff.engine]||ENG.rathole,dialer=S.ff.engine==='wstunnel'?wsDial(S.ff):E.dialer,dialSide=S.ff.role===dialer,otherName=ir?_L('خارج'):_L('ایران');
+  const E=ENG[S.ff.engine]||ENG.rathole,dialer=S.ff.engine==='ctunnel'?ctDial(S.ff):S.ff.engine==='wstunnel'?wsDial(S.ff):E.dialer,dialSide=S.ff.role===dialer,otherName=ir?_L('خارج'):_L('ایران');
   $('#directSec').classList.toggle('hidden',!direct);$('#rhWrap').classList.toggle('hidden',!dialSide);
   $('#lRh').textContent=_L('آدرس سرور ')+otherName+_L(' (دامنه یا IP)');
   $('#rhHint').textContent=S.ff.engine==='iptables'?_L('پورت‌های سرویس روی این سرور به همین آدرس فوروارد می‌شوند.'):(bh?_L('برای عبور از کلادفلر با ws/wss، دامنه‌ی پروکسی‌شده را وارد کنید.'):'');
   $('#directHint').textContent=dialSide?'':_L('این سرور روی همه آدرس‌ها روی پورت تانل گوش می‌دهد و سرور ')+otherName+_L(' به آن وصل می‌شود؛ پورت تانل را در فایروال باز کنید.');
-  $('#v6Wrap').classList.toggle('hidden',S.ff.engine==='wstunnel'||!(ir&&(!bh||direct||cdn)));
+  $('#v6Wrap').classList.toggle('hidden',S.ff.engine==='ctunnel'||S.ff.engine==='wstunnel'||!(ir&&(!bh||direct||cdn)));
+  if(nativeCt){$('#directHint').textContent='';$('#modeHint').textContent=ctNative();return}
+  if(direct&&S.ff.engine==='ctunnel'){$('#lRh').textContent=otherName+' · IPv4';$('#rhHint').textContent=ctDir()}
   if(direct){$('#modeHint').textContent=_L('اتصال مستقیم: سرور ')+(dialer==='iran'?_L('ایران مستقیم به خارج'):_L('خارج مستقیم به ایران'))+_L(' وصل می‌شود؛ لینک شبکه ساخته نمی‌شود.');
     return}
   $('#modeHint').textContent=cdn?(bh?_L('Backhaul از طریق کلادفلر: سرور خارج با WebSocket (پیشنهادی wssmux) به دامنه کلادفلر وصل می‌شود؛ لینک شبکه ساخته نمی‌شود و IP سرور ایران پشت کلادفلر مخفی می‌ماند.'):_L('CDN قدیمی rathole (فقط ویرایش). برای تانل جدید از Backhaul استفاده کنید.')):_L('تانل داخل GRE بین دو سرور ساخته می‌شود.');
@@ -11862,7 +12146,7 @@ function renderSvcs(){
 function addBulk(){
   const input=$('#bulkPorts'),ty=$('#bulkType').value;
   const tokens=input.value.split(/[,\s،]+/).filter(Boolean);
-  const added=new Set(),existing=new Set(S.ff.services.filter(s=>s.type===ty).map(s=>+s.port));
+  const added=new Set(),existing=new Set(S.ff.services.filter(s=>S.ff.engine!=='ctunnel'&&s.type===ty).map(s=>+s.port));
   if(!tokens.length){toast(_L('حداقل یک پورت سرویس اضافه کنید'),'err');return false}
   for(const token of tokens){
     const m=/^(\d+)(?:-(\d+))?$/.exec(token);
@@ -11871,7 +12155,9 @@ function addBulk(){
     if(b-a+1>200){toast(_L('بازه حداکثر 200 پورت'),'err');return false}
     for(let i=a;i<=b;i++)if(!existing.has(i))added.add(i);
   }
-  for(const port of added)S.ff.services.push({port,type:ty});
+  for(const port of added)for(const type of S.ff.engine==='ctunnel'?['tcp','udp']:[ty]){
+    if(!S.ff.services.some(s=>+s.port===port&&s.type===type))S.ff.services.push({port,type});
+  }
   input.value='';renderSvcs();if(added.size)toast(added.size+_L(' پورت اضافه شد'),'ok');
   return true;
 }
@@ -11906,7 +12192,11 @@ function validateForm(){
   const f=S.ff,clone=!!S.src,cdn=f.mode==='cdn';let ok=true;
   const need=(n,m)=>{if(ok&&!String(f[n]||'').trim()){fieldErr(n,m);ok=false}};
   need('port',_L('پورت تانل را وارد کنید'));
-  const E=ENG[f.engine]||ENG.rathole,dialer=f.engine==='wstunnel'?wsDial(f):E.dialer;
+  const E=ENG[f.engine]||ENG.rathole,dialer=f.engine==='ctunnel'?ctDial(f):f.engine==='wstunnel'?wsDial(f):E.dialer;
+  if(f.engine==='ctunnel'){
+    if(f.role===dialer&&(f.ct.method==='quic-datagram'||CTT.includes(f.ct.method)&&f.ct.tls)&&!/^[a-f0-9]{64}$/i.test(f.ct.pin)){fieldErr('ct_pin',ctPin());return false}
+    if(f.services.some(s=>!f.services.some(x=>+s.port===+x.port&&s.type!==x.type))){fieldErr('services',ctNote());return false}
+  }
   if(f.engine==='wstunnel'){
     if(f.ws.tls==='domain'&&!f.ws.domain){fieldErr('ws_domain',wsLabel('دامنه گواهی لازم است','Certificate domain required',"请输入证书域名","Укажите домен сертификата"));return false}
     if(['ws','http'].includes(f.ws.scheme)&&!f.ws.allow_plain){fieldErr('ws_allow_plain',wsLabel('بدون TLS را تأیید کنید','Confirm plaintext',"请确认使用未加密连接","Подтвердите соединение без TLS"));return false}
@@ -11939,6 +12229,7 @@ function collect(){
     conn_pool:f.conn_pool.value.trim(),aggressive:f.aggressive.checked,dial_timeout:f.dial_timeout.value.trim(),edge_ip:f.edge_ip.value.trim(),remote_host:f.remote_host.value.trim(),
     link:f.link.value,protocol:f.protocol.value,tcp_mux:f.tcp_mux.checked,pool:f.pool.value.trim(),gtransport:f.gtransport.value,obfs:f.obfs.value.trim(),xsec:f.xsec.value,sni:f.sni.value.trim(),fec:f.fec.value,faketcp:f.faketcp.checked,mptcp:f.mptcp.checked,mptcp_ips:f.mptcp_ips.value.trim(),
     dns_domain:f.dns_domain.value.trim().toLowerCase(),resolver:f.resolver.value.trim(),icmp_quiet:f.icmp_quiet.checked});
+  if(S.ff.engine==='ctunnel')S.ff.ct=readCt();
   if(S.ff.engine==='wstunnel')S.ff.ws=readWs();
   if(S.ff.engine==='gost')S.ff.transport=S.ff.gtransport;
   else if(!['backhaul','rathole'].includes(S.ff.engine))S.ff.transport=S.form?.transport||'tls';
@@ -12013,7 +12304,7 @@ async function renderCore(){
   $('#raBtn').onclick=restartGroup;paintGroup();
 }
 
-const CORE_FILES={wstunnel:'WSTunnel 11.1.0 · Linux amd64 / arm64 · SHA-256',frp:_L('frp_X_linux_amd64.tar.gz (شامل frps و frpc)'),gost:'gost_3.x_linux_amd64.tar.gz',hysteria:'hysteria-linux-amd64',xray:'Xray-linux-64.zip',dnstt:'dnstt-linux-amd64.tar.gz',icmp:'pingtunnel-linux-amd64.tar.gz',amneziawg:'amneziawg-linux-amd64.tar.gz',udpspeeder:'udpspeeder-linux-amd64.tar.gz',phantun:'phantun-linux-amd64.zip'};
+const CORE_FILES={ctunnel:'ctunnel-offline-{amd64,arm64,armv7}.zip · 2.2.0 · SHA-256',wstunnel:'WSTunnel 11.1.0 · Linux amd64 / arm64 · SHA-256',frp:_L('frp_X_linux_amd64.tar.gz (شامل frps و frpc)'),gost:'gost_3.x_linux_amd64.tar.gz',hysteria:'hysteria-linux-amd64',xray:'Xray-linux-64.zip',dnstt:'dnstt-linux-amd64.tar.gz',icmp:'pingtunnel-linux-amd64.tar.gz',amneziawg:'amneziawg-linux-amd64.tar.gz',udpspeeder:'udpspeeder-linux-amd64.tar.gz',phantun:'phantun-linux-amd64.zip'};
 async function renderGenCores(){
   const box=$('#genCores');if(!box)return;let c;
   try{c=await api('cores')}catch(e){box.textContent=e.message;return}
@@ -12403,6 +12694,7 @@ function renderGuide(){
     cons:[_L('تنظیمات بیشتر؛ ترنسپورت و mux_version باید دو طرف یکی باشد'),_L('UDP فقط روی tcp')],
     when:_L('گزینه پیشنهادی برای بیشتر سرورها (با tcpmux)؛ همچنین برای کاربر زیاد یا CDN / مخفی کردن IP ایران.'),
     tips:[_L('برای لینک/مستقیم: tcpmux. برای CDN: wssmux.'),_L('در CDN، Heartbeat سمت ایران زیر 80 ثانیه.'),_L('Connection pool سمت خارج را برای کاربر زیاد 16 تا 32 کنید.')]})+
+  eng('g-ctunnel','C-Tunnel',{what:ctNote(),dir:ctDir(),modes:'Direct, GRE, IPIP, SIT, AmneziaWG',tr:CTM.join(' · '),udp:'TCP + UDP',ports:ctNote(),pros:['TLS · QUIC · FEC · PROXY v2'],cons:[ctNative()],when:ctDir(),tips:[ctPin(),'ctunnel-offline-{amd64,arm64,armv7}.zip · 2.2.0'],extra:''})+
   eng('g-wstunnel','WSTunnel',{what:WT('what'),dir:WT('dir'),modes:'Direct, GRE, IPIP, SIT, AmneziaWG',tr:'WS, WSS, HTTP/2, WebTransport',udp:'TCP + UDP',ports:WT('ports'),
     pros:['TLS, mTLS, IPv6, Unix, SOCKS5, HTTP CONNECT'],cons:[WT('self'),WT('wts')],when:WT('when'),tips:[WT('install'),WT('match')],
     extra:wsBlock('example','iran','abroad','link')+wsBlock('transport','web','wts')+wsBlock('cert','domain','pem','ca')+wsAdvanced()+wsBlock('trouble','test','cron')})+
@@ -12608,74 +12900,6 @@ function renderPanelCert(c){
       catch(err){log.classList.remove('hidden');log.textContent=err.message;throw err}})};
 }
 
-// Four-second night effect. Paint only the small logo area at 25 fps.
-(()=>{
- const canvas=document.querySelector('.nightMark canvas');
- if(!canvas||!window.matchMedia)return;
- const c=canvas.getContext('2d');
- if(!c)return;
- const motion=matchMedia('(prefers-reduced-motion: reduce)');
- const mark=canvas.previousElementSibling;
- const sprite=document.createElement('canvas');
- sprite.width=114;sprite.height=110;
- const ctx=sprite.getContext('2d');
- if(!ctx)return;
- let ready=false,frame=0,last=-Infinity;
- let seed=423;const rand=()=>((seed=seed*16807%2147483647)/2147483647);
- const dust=Array.from({length:34},(_,i)=>[i*2.39996,rand(),rand(),rand()]);
- function light(x,y,r,col,a){
- const g=c.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,'rgba('+col+','+a+')');g.addColorStop(.38,'rgba('+col+','+a*.46+')');g.addColorStop(1,'rgba('+col+',0)');c.fillStyle=g;c.fillRect(x-r,y-r,2*r,2*r)}
- function draw(t){
- const tau=Math.PI*2,p=.5-.5*Math.cos(t*tau);
- c.clearRect(0,0,168,168);c.save();c.translate(84,84);
- c.globalCompositeOperation='lighter';
- light(0,0,83,'0,70,255',.24+.42*p);
- for(const k of [-1,1])light(39*k,-6*k,52,'0,145,255',.15+.36*p);
- c.globalCompositeOperation='source-over';c.shadowColor='#019eff';c.shadowBlur=7+13*p;c.drawImage(sprite,-57,-55);c.shadowBlur=0;
- c.globalCompositeOperation='lighter';
- for(const [a,ph,v,w] of dust){
- const u=(t*(w>.55?3:2)+ph)%1,ang=a+.23*Math.sin(u*3.14),r=40+u*(21+v*15);
- let x=r*Math.cos(ang),y=r*Math.sin(ang)-7*u;
- const f=Math.sin(Math.PI*u)**1.5,sz=.9+1.6*v;
- c.globalAlpha=f;light(x,y,sz*4.4,'0,133,255',.9);
- c.fillStyle=w>.5?'#edffff':'#28c6ff';c.beginPath();c.arc(x,y,sz,0,tau);c.fill();
- }
- for(const [x,y,ph] of [[-43,-41,.13],[44,41,.37],[43,-42,.66],[-45,40,.87],[-3,0,.51]]){
- const f=Math.max(0,Math.cos((t-ph)*tau))**24;
- c.globalAlpha=f;light(x,y,23,'63,195,255',.85);light(x,y,7,'211,252,255',1);
- c.fillStyle='white';c.beginPath();for(let j=0;j<8;j++){const a=j*Math.PI/4+.14,r=j%2?2:9+8*f;c.lineTo(x+r*Math.cos(a),y+r*Math.sin(a))}c.closePath();c.fill();
- }
- c.restore();
- }
- function tick(now){
-   if(now-last>=39){
-     last=now;
-     draw((now%4000)/4000);
-   }
-   frame=requestAnimationFrame(tick);
- }
- function sync(){
-   cancelAnimationFrame(frame);
-   frame=0;
-   if(ready&&!document.hidden&&!motion.matches&&document.documentElement.dataset.theme==='dark'&&canvas.getClientRects().length){
-     last=-Infinity;
-     frame=requestAnimationFrame(tick);
-   }
- }
- function load(){
-   if(!mark.naturalWidth)return;
-   ctx.drawImage(mark,0,0,114,110);
-   ready=true;
-   sync();
- }
- const observer=new MutationObserver(sync);
- observer.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
- observer.observe(document.getElementById('app'),{attributes:true,attributeFilter:['class']});
- document.addEventListener('visibilitychange',sync);
- if(motion.addEventListener)motion.addEventListener('change',sync);
- else motion.addListener(sync);
- if(mark.complete)load();else mark.addEventListener('load',load,{once:true});
-})();
 
 /* ---------------- boot ---------------- */
 (async()=>{try{const d=await api('list');S.tunnels=d.tunnels;S.sys=d.system;showApp(true)}catch(e){showLogin()}})();
